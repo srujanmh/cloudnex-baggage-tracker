@@ -41,19 +41,42 @@ header p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
 h2 { font-size: 15px; margin: 0 0 10px; letter-spacing: .2px; }
 h2 small { color: var(--muted); font-weight: 500; margin-left: 6px; }
 .conveyor { width: 100%; height: auto; display: block; }
-.belt { fill: none; stroke: #1E3657; stroke-width: 6; }
-.belt-flow { fill: none; stroke: var(--cyan); stroke-width: 2; stroke-dasharray: 4 14; opacity: .55; animation: flow 1.2s linear infinite; }
-@keyframes flow { to { stroke-dashoffset: -18; } }
-.node { fill: #0E1B2E; stroke-width: 1.6; }
-.node.chk { stroke: var(--teal); } .node.sorter { stroke: var(--cyan); } .node.chute { stroke: var(--violet); }
-.node.load { stroke: var(--green); } .node.load.closed { stroke: #475569; opacity: .6; }
-.nl { fill: var(--text); font-size: 12px; font-weight: 700; text-anchor: middle; }
-.ns { fill: var(--muted); font-size: 11px; text-anchor: middle; }
-.nc { fill: var(--muted); font-size: 11px; text-anchor: end; }
-.bag { stroke: #0A1322; stroke-width: 1; transition: cx .8s ease, cy .8s ease; }
-.pulse { animation: pulse 1s ease-in-out infinite; }
-@keyframes pulse { 50% { opacity: .35; } }
-.legend text { fill: var(--muted); font-size: 11.5px; }
+.belt { fill: none; stroke: #1E3657; stroke-width: 12; stroke-linecap: round; }
+.belt-move { fill: none; stroke: #2E4C74; stroke-width: 12; stroke-dasharray: 2 10; animation: belt 0.9s linear infinite; }
+@keyframes belt { to { stroke-dashoffset: -12; } }
+.loader { stroke: #1E3657; stroke-width: 8; stroke-linecap: round; }
+.desk .counter { fill: #13243C; stroke: var(--teal); stroke-width: 1.5; }
+.desk .screen { fill: #0E1B2E; stroke: var(--teal); stroke-width: 1.5; }
+.stroke { stroke: var(--teal); stroke-width: 1.5; }
+.lbl { fill: var(--text); font-size: 12px; font-weight: 700; text-anchor: middle; }
+.lbl.small { font-size: 11px; font-weight: 600; fill: var(--muted); }
+.antenna line { stroke: #4B6487; stroke-width: 1.5; }
+.antenna .dot { fill: var(--cyan); }
+.antenna .wave { fill: none; stroke: var(--cyan); stroke-width: 1.4; opacity: .25; animation: ping 1.8s ease-in-out infinite; }
+.antenna .w2 { animation-delay: .3s; }
+@keyframes ping { 40% { opacity: .95; } }
+.sorter .drum { fill: #0E1B2E; stroke: var(--cyan); stroke-width: 2; }
+.sorter .spin line { stroke: #2E4C74; stroke-width: 3; }
+.spin { animation: spin 6s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.sorter .hub { fill: var(--cyan); }
+.chute .slide { fill: #1B1736; stroke: var(--violet); stroke-width: 1.5; }
+.chute.idle { opacity: .45; }
+.plane .body { fill: #13243C; stroke: #6C88AE; stroke-width: 1.5; }
+.plane .wing { fill: #0E1B2E; stroke: #6C88AE; stroke-width: 1.5; }
+.plane .win { fill: #6C88AE; }
+.plane .hold { fill: rgba(52, 211, 153, .25); stroke: var(--green); stroke-width: 1.3; }
+.plane .plbl { fill: var(--text); font-size: 12px; font-weight: 700; text-anchor: middle; }
+.plane .closed-tag { fill: var(--muted); font-size: 11px; font-weight: 600; text-anchor: middle; }
+.plane.closed { opacity: .45; }
+.bag { transition: transform 1.4s cubic-bezier(.4, 0, .2, 1); }
+.bag .handle { fill: none; stroke-width: 1.6; }
+.bag .strap { stroke: rgba(10, 19, 34, .35); stroke-width: 1.2; }
+.bag .ring { fill: none; stroke-width: 2; opacity: .8; animation: pulse 1s ease-in-out infinite; }
+.bag .bang { fill: #fff; font-size: 8px; font-weight: 800; text-anchor: middle; }
+@keyframes pulse { 50% { opacity: .15; } }
+.legend text { fill: var(--muted); font-size: 12px; }
+@media (prefers-reduced-motion: reduce) { .belt-move, .spin, .antenna .wave, .bag .ring { animation: none; } .bag { transition: none; } }
 .alerts { display: flex; flex-direction: column; }
 .alert-list { overflow-y: auto; max-height: 390px; display: flex; flex-direction: column; gap: 8px; padding-right: 4px; }
 .alert { border: 1px solid var(--line); border-left: 4px solid var(--cyan); border-radius: 0; background: var(--panel2); padding: 9px 11px; font-size: 13px; }
