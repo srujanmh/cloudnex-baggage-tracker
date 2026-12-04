@@ -47,7 +47,9 @@ jobs:
           fi
           if [ "$ROLE" = "staff" ]; then
             aws cognito-idp admin-add-user-to-group --user-pool-id $POOL --username "$EMAIL" --group-name staff
+            aws cognito-idp admin-remove-user-from-group --user-pool-id $POOL --username "$EMAIL" --group-name passengers 2>/dev/null || true
           else
+            aws cognito-idp admin-add-user-to-group --user-pool-id $POOL --username "$EMAIL" --group-name passengers
             aws cognito-idp admin-remove-user-from-group --user-pool-id $POOL --username "$EMAIL" --group-name staff 2>/dev/null || true
           fi
           echo "### ${ROLE^} account ready: $EMAIL" >> $GITHUB_STEP_SUMMARY

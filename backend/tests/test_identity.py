@@ -129,3 +129,59 @@ def test_accounts_survive_a_new_day(app):
     app.post("/api/me/alerts", json={"enabled": True}, headers=bearer(CUST))
     app.post("/api/sim/reset", headers=bearer(STAFF))
     assert app.get("/api/me", headers=bearer(CUST)).json()["alerts_email"] is True
+
+
+class FakeIdp:
+    def __init__(self):
+        self.added, self.removed = [], []
+
+    def admin_add_user_to_group(self, UserPoolId, Username, GroupName):
+        self.added.append((Username, GroupName))
+
+    def admin_remove_user_from_group(self, UserPoolId, Username, GroupName):
+        self.removed.append((Username, GroupName))
+
+
+@pytest.fixture
+def idp(app, monkeypatch):
+    from app import identity
+    fake = FakeIdp()
+    monkeypatch.setattr(identity, "_idp", lambda: fake)
+    monkeypatch.setattr(identity, "_joined", set())
+    monkeypatch.setenv("STAFF_CODE", "JOIN2026CODE")
+    return fake
+
+
+def test_staff_code_check_before_sign_up(app, idp):
+    assert app.post("/api/staff/verify-code", json={"code": "JOIN2026CODE"}).json() == {"ok": True}
+    assert app.post("/api/staff/verify-code", json={"code": "wrong-code"}).json() == {"ok": False}
+    assert app.post("/api/staff/verify-code", json={"code": "x"}).status_code == 422
+
+
+def test_join_staff_needs_sign_in_and_the_right_code(app, idp):
+    new = token(sub="n-1", email="new@example.com", name="New Staff")
+    assert app.post("/api/staff/join", json={"code": "JOIN2026CODE"}).status_code == 401
+    assert app.post("/api/staff/join", json={"code": "nope-nope"}, headers=bearer(new)).status_code == 403
+    assert idp.added == []
+    r = app.post("/api/staff/join", json={"code": " JOIN2026CODE "}, headers=bearer(new))
+    assert r.status_code == 200 and r.json()["ok"]
+    assert idp.added == [("n-1", "staff")] and idp.removed == [("n-1", "passengers")]
+
+
+def test_no_staff_code_configured_means_nobody_can_join(app, idp, monkeypatch):
+    monkeypatch.delenv("STAFF_CODE")
+    assert app.post("/api/staff/verify-code", json={"code": "anything1"}).json() == {"ok": False}
+
+
+def test_passengers_are_put_in_the_passengers_group_once(app, idp, monkeypatch):
+    from app import config as C
+    monkeypatch.setattr(C, "MODE", "aws")
+    from app import store as S
+    monkeypatch.setattr(S, "_store", S.MemoryStore())
+    from app import customers
+    monkeypatch.setattr(customers, "view", lambda user: {"ok": True})
+    app.get("/api/me", headers=bearer(CUST))
+    app.get("/api/me", headers=bearer(CUST))
+    assert idp.added == [("u-1", "passengers")]          # once, not on every refresh
+    app.get("/api/me", headers=bearer(STAFF))
+    assert ("s-1", "passengers") not in idp.added          # staff are never put there

@@ -17,7 +17,9 @@ from fastapi import Header, HTTPException
 from . import config as C
 
 STAFF_GROUP = "staff"
+PASSENGER_GROUP = "passengers"
 _jwks = {"client": None}
+_joined = set()  # (sub, group) already added by this container
 
 
 @dataclass
@@ -26,6 +28,7 @@ class User:
     email: str
     name: str
     groups: list = field(default_factory=list)
+    username: str = ""
 
     @property
     def is_staff(self) -> bool:
@@ -65,7 +68,8 @@ def verify(token: Optional[str]) -> Optional[User]:
         return None
     email = claims.get("email", "")
     return User(sub=claims["sub"], email=email, name=(claims.get("name") or email.split("@")[0])[:80],
-                groups=list(claims.get("cognito:groups") or []))
+                groups=list(claims.get("cognito:groups") or []),
+                username=claims.get("cognito:username") or claims["sub"])
 
 
 def bearer(authorization: Optional[str]) -> Optional[str]:
@@ -83,3 +87,24 @@ def require_user(authorization: Optional[str] = Header(default=None)) -> User:
     if not user:
         raise HTTPException(401, "sign in required")
     return user
+
+
+def _idp():
+    import boto3
+    return boto3.client("cognito-idp", region_name=C.COGNITO_REGION)
+
+
+def add_to_group(user: User, group: str):
+    if (user.sub, group) in _joined or group in user.groups:
+        return
+    _idp().admin_add_user_to_group(UserPoolId=C.COGNITO_POOL_ID, Username=user.username or user.sub, GroupName=group)
+    _joined.add((user.sub, group))
+
+
+def remove_from_group(user: User, group: str):
+    try:
+        _idp().admin_remove_user_from_group(UserPoolId=C.COGNITO_POOL_ID, Username=user.username or user.sub,
+                                            GroupName=group)
+    except Exception:
+        pass  # was not a member
+    _joined.discard((user.sub, group))

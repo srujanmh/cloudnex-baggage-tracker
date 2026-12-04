@@ -233,6 +233,20 @@ Resources:
       GroupName: staff
       Description: Airport operations staff (full dashboard controls)
 
+  PassengersGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      UserPoolId: !Ref UserPool
+      GroupName: passengers
+      Description: Passengers (see only their own bags); new passengers join automatically
+
+  StaffCodeSecret:                   # new staff enter this when they create a staff account
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${AWS::StackName}/staff-signup-code"
+      Description: Staff access code - needed to create a staff account on the dashboard
+      GenerateSecretString: { PasswordLength: 12, ExcludePunctuation: true, ExcludeLowercase: true, IncludeSpace: false }
+
   # ---------- Customer email alerts (one topic, filtered per customer) ----------
   CustomerTopic:
     Type: AWS::SNS::Topic
@@ -315,6 +329,7 @@ Resources:
           STREAM_FUNCTION_NAME: !If [HasKinesis, !Ref StreamProcessorFunction, ""]
           PUSH_FUNCTION_NAME: !Ref PushFunction
           WS_FUNCTION_NAME: !Ref WsFunction
+          STAFF_CODE_SECRET_ARN: !Ref StaffCodeSecret
           WS_URL: !Sub "wss://${LiveApi}.execute-api.${AWS::Region}.amazonaws.com/live"
           CUSTOMER_TOPIC_ARN: !Ref CustomerTopic
       Policies:
@@ -330,7 +345,10 @@ Resources:
               Resource: !GetAtt AppLogGroup.Arn
             - Effect: Allow
               Action: secretsmanager:GetSecretValue
-              Resource: [!Ref AdminKeySecret, !Ref IngestKeySecret]
+              Resource: [!Ref AdminKeySecret, !Ref IngestKeySecret, !Ref StaffCodeSecret]
+            - Effect: Allow             # put new passengers / new staff into the right Cognito group
+              Action: [cognito-idp:AdminAddUserToGroup, cognito-idp:AdminRemoveUserFromGroup]
+              Resource: !GetAtt UserPool.Arn
             - Effect: Allow
               Action: lambda:InvokeFunction
               Resource: !GetAtt SimFunction.Arn
@@ -800,6 +818,9 @@ Outputs:
   UserPoolId:
     Description: Cognito user pool for staff and customer sign-in
     Value: !Ref UserPool
+  StaffCodeSecretName:
+    Description: Secrets Manager secret holding the staff access code (Retrieve secret value; give it only to staff)
+    Value: !Sub "${AWS::StackName}/staff-signup-code"
   UserPoolClientId:
     Description: Cognito app client the dashboard signs in with
     Value: !Ref UserPoolClient

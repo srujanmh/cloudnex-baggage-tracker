@@ -207,7 +207,34 @@ SignedIn = Annotated[identity.User, Depends(identity.require_user)]
 
 @app.get("/api/me")
 def me(user: SignedIn):
+    if not user.is_staff and identity.PASSENGER_GROUP not in user.groups and C.MODE == "aws":
+        try:  # new passengers land in the "passengers" group automatically
+            identity.add_to_group(user, identity.PASSENGER_GROUP)
+        except Exception as exc:
+            log("WARN", "could not add passenger to group", error=type(exc).__name__)
     return customers.view(user)
+
+
+class CodeIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    code: str = Field(min_length=4, max_length=64)
+
+
+@app.post("/api/staff/verify-code")
+def verify_staff_code(body: CodeIn):
+    """Checked before a new staff member creates their account (no account is created on a wrong code)."""
+    return {"ok": auth.staff_code_ok(body.code)}
+
+
+@app.post("/api/staff/join")
+def join_staff(body: CodeIn, user: SignedIn):
+    """A signed-in user with the right staff access code is put straight into the staff group."""
+    if not auth.staff_code_ok(body.code):
+        raise HTTPException(403, "wrong staff access code")
+    if not user.is_staff:
+        identity.add_to_group(user, identity.STAFF_GROUP)
+        identity.remove_from_group(user, identity.PASSENGER_GROUP)
+    return {"ok": True, "refresh_token_needed": True}
 
 
 class TripIn(BaseModel):

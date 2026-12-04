@@ -43,7 +43,7 @@ jobs:
         run: |
           POOL=$(aws cloudformation describe-stacks --stack-name $STACK --query "Stacks[0].Outputs[?OutputKey=='UserPoolId'].OutputValue" --output text)
           RUN=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}
-          for who in staff cust; do
+          for who in staff cust joiner; do
             EMAIL="e2e-$who-$RUN@example.com"; PASS="E2e$(openssl rand -hex 12)a1"
             echo "::add-mask::$PASS"
             aws cognito-idp admin-create-user --user-pool-id $POOL --username "$EMAIL" --message-action SUPPRESS \
@@ -53,15 +53,18 @@ jobs:
           done
           aws cognito-idp admin-add-user-to-group --user-pool-id $POOL --username "e2e-staff-$RUN@example.com" --group-name staff
           echo "POOL=$POOL" >> $GITHUB_ENV
+          CODE=$(aws secretsmanager get-secret-value --secret-id $STACK/staff-signup-code --query SecretString --output text)
+          echo "::add-mask::$CODE"; echo "STAFF_CODE=$CODE" >> $GITHUB_ENV
       - name: Sign-in and real-time push on the live site
         run: |
           set -o pipefail
           python scripts/e2e_signin_live.py --url "$API" --admin-key "$ADMIN" --staff-email "$STAFF_EMAIL" \
-            --staff-password "$STAFF_PASS" --cust-email "$CUST_EMAIL" --cust-password "$CUST_PASS" | tee signin.txt
+            --staff-password "$STAFF_PASS" --cust-email "$CUST_EMAIL" --cust-password "$CUST_PASS" \
+            --joiner-email "$JOINER_EMAIL" --joiner-password "$JOINER_PASS" --staff-code "$STAFF_CODE" | tee signin.txt
       - name: Delete the test accounts
         if: always()
         run: |
-          for e in "$STAFF_EMAIL" "$CUST_EMAIL"; do
+          for e in "$STAFF_EMAIL" "$CUST_EMAIL" "$JOINER_EMAIL"; do
             [ -n "$e" ] && aws cognito-idp admin-delete-user --user-pool-id "$POOL" --username "$e" || true
           done
       - name: Summary

@@ -44,6 +44,16 @@ def ingest_key():
     return _key("INGEST_KEY", C.INGEST_KEY_SECRET_ARN)
 
 
+def staff_code():
+    return _key("STAFF_CODE", C.STAFF_CODE_SECRET_ARN)
+
+
+def staff_code_ok(given: Optional[str]) -> bool:
+    """The staff access code for staff sign-up. No code configured = nobody can join (fails closed)."""
+    code = staff_code()
+    return bool(code) and _matches((given or "").strip(), code)
+
+
 def enabled() -> bool:
     return C.MODE == "aws" or bool(os.getenv("ADMIN_KEY") or os.getenv("INGEST_KEY"))
 

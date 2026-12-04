@@ -13,7 +13,7 @@
 | Repository | https://github.com/srujanmh/cloudnex-baggage-tracker |
 | Deploys, tests and audits | https://github.com/srujanmh/cloudnex-baggage-tracker/actions |
 | Add a staff or passenger account | Actions → **add-staff** → Run workflow (email, name, role); Cognito emails a temporary password |
-| Admin key / ingest key | AWS Secrets Manager → `cloudnex-baggage/admin-key` · `cloudnex-baggage/ingest-key` → *Retrieve secret value* |
+| Admin key / ingest key / staff access code | AWS Secrets Manager → `cloudnex-baggage/admin-key` · `ingest-key` · `staff-signup-code` → *Retrieve secret value* |
 
 Region: **ap-south-1 (Mumbai)** · Stack: **`cloudnex-baggage`** · GitHub Actions deploys every push to `main`, signing in to AWS through an OIDC role, so no access keys are stored.
 
@@ -21,7 +21,7 @@ Region: **ap-south-1 (Mumbai)** · Stack: **`cloudnex-baggage`** · GitHub Actio
 
 | Check | Result |
 |---|---|
-| Backend tests | 56 / 56 passed |
+| Backend tests | 60 / 60 passed |
 | Lint (ruff) · known vulnerabilities (pip-audit, npm audit) | clean · none |
 | Browser test, local / live site | 61 / 61 · 69 / 69 passed |
 | Live sign-in + real-time push test (real Cognito, throwaway accounts) | 18 / 18 passed · new alert on the staff board in 0.8 s |
@@ -123,10 +123,11 @@ The deployed stack runs **API Gateway → FastAPI on Lambda → DynamoDB**, with
 | Who | How they get in | What they see |
 |---|---|---|
 | **Anyone** | just open the link | the ops board, view-only, passenger surnames shortened (*Aarav S.*) |
-| **Passenger** | **🔒 Sign in → New passenger? Create account** (name, email, password, 6-digit email code) | **My bags**: each of their bags on a live tracker (checked in → sorting → gate belt → aircraft), plain-language updates, and optional email alerts. Only their own bags. |
-| **Staff** | invited with the **add-staff** workflow; sign in with the emailed temporary password, then choose their own | the full board with every control and full names |
+| **Passenger** | **🔒 Sign in → 🧳 Passenger → New passenger? Create account** (name, email, password, 6-digit email code); they join the Cognito **passengers** group automatically | **My bags**: each of their bags on a live tracker (checked in → sorting → gate belt → aircraft), plain-language updates, and optional email alerts. Only their own bags. |
+| **Staff** | **🔒 Sign in → 🛂 Staff → New staff? Create staff account** with the **staff access code** (Secrets Manager → `cloudnex-baggage/staff-signup-code`); they join the **staff** group directly. Or invite them with the **add-staff** workflow | the full board with every control and full names |
 | **Automation / CI** | admin key / ingest key headers | as before |
 
+- **Choose your side.** The sign-in panel has **Passenger** and **Staff** buttons. A passenger account is refused on the Staff side and a staff account on the Passenger side. Real permissions are still enforced by the API on every request.
 - **Sign-in** is **Amazon Cognito** (email + password, verified email, 8+ characters with a number). The browser sends the Cognito ID token; the API checks its signature (the pool's JWKS), issuer, audience, expiry and type. The `staff` group gives admin rights; a passenger's token cannot use staff routes.
 - **Passengers get bags** by **booking a demo trip** (a bag is checked in for them on a real simulated flight and moves like any other) or by **claiming** a bag they already have with its tag + their surname.
 - **Real-time:** every change to a bag and every new alert flows **DynamoDB stream → push Lambda → API Gateway WebSocket** to open browsers within about a second. Staff and viewers get board updates; each passenger only gets their own bags. Connecting with an invalid token is refused. The page still polls slowly as a safety net.
@@ -195,6 +196,7 @@ Board reads are public. Passenger routes need a Cognito ID token (`Authorization
 | GET | `/api/cloudwatch` | — | Live CloudWatch metrics, alarm states and important log lines |
 | GET | `/api/bags/{tag}` · `/api/alerts?limit=` | — | One bag with its route; recent alerts |
 | GET | `/api/config` | — | Cognito pool/client IDs and the WebSocket URL for the browser |
+| POST | `/api/staff/verify-code` · `/api/staff/join` | — · signed in | Check the staff access code · join the staff group with it |
 | GET | `/api/me` | passenger | The signed-in passenger's bags, updates, bookable flights, email-alert status |
 | POST | `/api/me/trip` · `/api/me/claim` · `/api/me/alerts` | passenger | Book a demo trip · claim a bag (tag + surname) · email alerts on/off |
 | WS | `wss://…/live?token=<ID token>` | optional | Real-time updates (no token = public viewer) |
@@ -217,7 +219,7 @@ curl -X POST $API/api/events \
 ## Tests
 
 ```
-cd backend && python -m pytest -q          # 56 tests
+cd backend && python -m pytest -q          # 60 tests
 python scripts/e2e_dom_check.py --url http://localhost:5173 --admin-key <key>   # 61 browser checks locally, 69 on AWS
 python scripts/api_audit.py --url <api-url> --admin-key <key> --ingest-key <key>   # 55 live API checks
 python scripts/e2e_signin_live.py ...       # 18 live sign-in + push checks (the e2e-live workflow creates and deletes the test accounts)

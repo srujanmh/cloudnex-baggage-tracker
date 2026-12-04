@@ -256,8 +256,9 @@ async def film(url, admin_key, out, staff=None, passenger=None):
         await f.wait(2.4)
         await f.ring(None)
 
-        async def sign_in(email, password):
+        async def sign_in(email, password, role):
             await f.click(page.locator(".lockbtn"))
+            await f.click(page.locator(f"[data-testid=role-{role}]"), 0.4)
             em = page.locator("[data-testid=signin] input[type=email]")
             await f.click(em, 0.2)
             await em.type(email, delay=22)
@@ -269,8 +270,8 @@ async def film(url, admin_key, out, staff=None, passenger=None):
 
         if staff:
             # ---------- Staff sign-in (Cognito) ----------
-            await f.caption("Staff sign in with Amazon Cognito", "Passengers use the same sign-in, but only ever see their own bags")
-            await sign_in(*staff)
+            await f.caption("Sign in as Passenger or Staff (Amazon Cognito)", "A passenger account is refused on the Staff side, and the other way round")
+            await sign_in(*staff, "staff")
             await page.wait_for_selector(".who", timeout=20000)
             await f.wait(0.8)
             await f.ring(".who")
@@ -436,7 +437,7 @@ async def film(url, admin_key, out, staff=None, passenger=None):
             await f.caption("Now the passenger's side", "Staff sign out · a passenger signs in on their phone or laptop")
             await f.click(page.locator(".signout"), 0.5)
             await page.wait_for_selector(".flight", timeout=20000)
-            await sign_in(*passenger)
+            await sign_in(*passenger, "passenger")
             await page.wait_for_selector("[data-testid=my-bags]", timeout=20000)
             await f.caption("My bags: only this passenger's bags", "Signed in with Amazon Cognito · ● Live = WebSocket connected")
             await f.ring("[data-testid=live-state]")

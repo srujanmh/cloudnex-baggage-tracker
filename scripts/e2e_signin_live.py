@@ -37,8 +37,9 @@ def wait_for(fn, seconds, step=0.5):
     return fn()
 
 
-def sign_in(page, email, password):
+def sign_in(page, email, password, role="passenger"):
     page.click(".lockbtn")
+    page.click(f"[data-testid=role-{role}]")
     page.fill("[data-testid=signin] input[type=email]", email)
     page.fill("[data-testid=signin] input[type=password]", password)
     page.click("[data-testid=signin] button[type=submit]")
@@ -46,7 +47,8 @@ def sign_in(page, email, password):
 
 def main():
     p = argparse.ArgumentParser()
-    for a in ("url", "admin-key", "staff-email", "staff-password", "cust-email", "cust-password"):
+    for a in ("url", "admin-key", "staff-email", "staff-password", "cust-email", "cust-password",
+              "joiner-email", "joiner-password", "staff-code"):
         p.add_argument(f"--{a}", required=True)
     a = p.parse_args()
     url = a.url.rstrip("/")
@@ -75,6 +77,42 @@ def main():
                                 cfg["wsUrl"])
         check("WebSocket refuses a bad token", refused == "refused", refused)
 
+        # ---------- wrong role is refused ----------
+        sign_in(page, a.cust_email, a.cust_password, "staff")
+        page.wait_for_selector(".smsg.bad", timeout=20000)
+        check("passenger account refused on the Staff side", "passenger account" in page.inner_text(".smsg"),
+              page.inner_text(".smsg"))
+        check("...and nobody is signed in", page.query_selector(".who") is None)
+        page.reload()
+        page.wait_for_selector(".flight", timeout=30000)
+        sign_in(page, a.staff_email, a.staff_password, "passenger")
+        page.wait_for_selector(".smsg.bad", timeout=20000)
+        check("staff account refused on the Passenger side", "staff account" in page.inner_text(".smsg"), page.inner_text(".smsg"))
+        page.reload()
+        page.wait_for_selector(".flight", timeout=30000)
+
+        # ---------- staff access code ----------
+        bad = page.evaluate("fetch('/api/staff/verify-code', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({code: 'WRONG-CODE-1'})}).then(r => r.json())")
+        good = page.evaluate("(c) => fetch('/api/staff/verify-code', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({code: c})}).then(r => r.json())", a.staff_code)
+        check("staff access code: wrong refused, right accepted", bad == {"ok": False} and good == {"ok": True})
+        sign_in(page, a.joiner_email, a.joiner_password, "passenger")
+        page.wait_for_selector("[data-testid=my-bags]", timeout=20000)
+        joined = page.evaluate("""async ([code, cfg]) => {
+            const s = JSON.parse(localStorage.getItem('cloudnex-session'));
+            const call = (c) => fetch('/api/staff/join', {method: 'POST', headers: {'content-type': 'application/json', Authorization: 'Bearer ' + s.idToken}, body: JSON.stringify({code: c})}).then(r => r.status);
+            const wrong = await call('WRONG-CODE-1'), right = await call(code);
+            const r = await fetch(`https://cognito-idp.${cfg.region}.amazonaws.com/`, {method: 'POST',
+                headers: {'Content-Type': 'application/x-amz-json-1.1', 'X-Amz-Target': 'AWSCognitoIdentityProviderService.InitiateAuth'},
+                body: JSON.stringify({ClientId: cfg.clientId, AuthFlow: 'REFRESH_TOKEN_AUTH', AuthParameters: {REFRESH_TOKEN: s.refreshToken}})}).then(r => r.json());
+            const t = r.AuthenticationResult.IdToken;
+            const groups = JSON.parse(atob(t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')))['cognito:groups'] || [];
+            const step = await fetch('/api/sim/step', {method: 'POST', headers: {Authorization: 'Bearer ' + t}}).then(r => r.status);
+            return {wrong, right, groups, step} }""", [a.staff_code, cfg["cognito"]])
+        check("new staff with the right code join the staff group directly", joined["wrong"] == 403 and joined["right"] == 200
+              and "staff" in joined["groups"] and joined["step"] == 200, joined)
+        page.click(".signout")
+        page.wait_for_selector(".flight", timeout=20000)
+
         # ---------- passenger ----------
         sign_in(page, a.cust_email, a.cust_password)
         page.wait_for_selector("[data-testid=my-bags]", timeout=20000)
@@ -100,7 +138,7 @@ def main():
         page.wait_for_selector(".flight", timeout=20000)
 
         # ---------- staff ----------
-        sign_in(page, a.staff_email, a.staff_password)
+        sign_in(page, a.staff_email, a.staff_password, "staff")
         page.wait_for_selector(".who", timeout=20000)
         check("staff signed in", "Staff" in page.inner_text(".who"), page.inner_text(".who"))
         check("staff controls unlocked", wait_for(lambda: len(page.query_selector_all(".inject button:disabled")) == 0, 10))

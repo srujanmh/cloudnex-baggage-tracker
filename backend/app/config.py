@@ -26,6 +26,7 @@ CUSTOMER_TOPIC_ARN = os.getenv("CUSTOMER_TOPIC_ARN", "")  # per-customer email a
 # ADMIN_KEY / INGEST_KEY to switch auth on; with neither set, local mode is open.
 ADMIN_KEY_SECRET_ARN = os.getenv("ADMIN_KEY_SECRET_ARN", "")
 INGEST_KEY_SECRET_ARN = os.getenv("INGEST_KEY_SECRET_ARN", "")
+STAFF_CODE_SECRET_ARN = os.getenv("STAFF_CODE_SECRET_ARN", "")  # code a new staff member enters to sign up as staff
 
 CHECKIN_READERS = ["CHK-1", "CHK-2", "CHK-3"]
 SORTER = "SORT-A"
