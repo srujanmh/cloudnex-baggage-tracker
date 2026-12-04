@@ -88,7 +88,15 @@ export default function App() {
       setData(await call('/api/dashboard', 'GET', loadKey(), token))
       setError(null)
     } catch (e) {
-      setError(e.message)
+      if (e.status === 401) {
+        // A saved admin key or sign-in the server no longer accepts: forget it and go back to the sign-in page.
+        saveKey(''); setKey('')
+        clearSession(); setSession(null)
+        setData(null); setError(null)
+        say('Please sign in again: the saved sign-in or admin key on this browser is no longer valid.')
+      } else {
+        setError(e.message)
+      }
     } finally {
       busy.current = false
     }
@@ -198,7 +206,12 @@ export default function App() {
   }
 
   if (!data) {
-    return <div className="loading">{error ? `Cannot reach the API (${error}). Is the backend running?` : 'Connecting to baggage telemetry…'}</div>
+    return (
+      <div className="loading">
+        {error ? `Cannot reach the API (${error}). Please check your connection.` : 'Connecting to baggage telemetry…'}
+        {error && <div><button className="primary" onClick={() => { saveKey(''); setKey(''); signOut(); setError(null) }}>Back to sign-in</button></div>}
+      </div>
+    )
   }
   const s = data.summary
   const now = data.now
