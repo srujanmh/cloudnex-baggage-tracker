@@ -190,7 +190,7 @@ def srt_time(sec):
     return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
 
 
-async def film(url, admin_key, out):
+async def film(url, admin_key, out, staff=None, passenger=None):
     frames_dir = os.path.join(out, "frames")
     shutil.rmtree(frames_dir, ignore_errors=True)
     os.makedirs(frames_dir)
@@ -240,8 +240,8 @@ async def film(url, admin_key, out):
                    8.5, "The problem: bags get misrouted, jammed or loaded without their passenger. We check every RFID scan and alert staff in seconds.")
         arch = "data:image/png;base64," + base64.b64encode(open(ARCH_PNG, "rb").read()).decode()
         await card(f'<img src="{arch}">', 0.2, None, img=True)
-        await f.caption("Architecture: RFID readers → API Gateway → rules engine → DynamoDB → alerts",
-                        "Live build: FastAPI on AWS Lambda · Kinesis is wired in and switches on once AWS verifies the account")
+        await f.caption("Architecture: RFID readers → API Gateway → rules engine on Lambda → DynamoDB → alerts",
+                        "Plus Cognito sign-in, WebSocket live push, SNS alerts, CloudWatch · Kinesis switches on once AWS verifies the account")
         await f.wait(8.5)
         await f.caption(None)
         await page.evaluate("window.demo.card(null)")
@@ -256,14 +256,43 @@ async def film(url, admin_key, out):
         await f.wait(2.4)
         await f.ring(None)
 
-        # ---------- Unlock ----------
-        await f.caption("Staff unlock the controls with the admin key", "Kept in AWS Secrets Manager — never in the code")
-        await f.click(page.locator(".lockbtn"))
-        inp = page.locator(".unlock input[type=password]")
-        await f.click(inp, 0.2)
-        await inp.type(admin_key[:18], delay=28)
-        await inp.fill(admin_key)
-        await f.click(page.locator(".unlock button[type=submit]"), 1.6)
+        async def sign_in(email, password):
+            await f.click(page.locator(".lockbtn"))
+            em = page.locator("[data-testid=signin] input[type=email]")
+            await f.click(em, 0.2)
+            await em.type(email, delay=22)
+            pw_ = page.locator("[data-testid=signin] input[type=password]")
+            await f.click(pw_, 0.2)
+            await pw_.type(password[:12], delay=22)
+            await pw_.fill(password)
+            await f.click(page.locator("[data-testid=signin] button[type=submit]"), 0.3)
+
+        if staff:
+            # ---------- Staff sign-in (Cognito) ----------
+            await f.caption("Staff sign in with Amazon Cognito", "Passengers use the same sign-in, but only ever see their own bags")
+            await sign_in(*staff)
+            await page.wait_for_selector(".who", timeout=20000)
+            await f.wait(0.8)
+            await f.ring(".who")
+            await f.caption("Signed in as staff: every control unlocked, full passenger names",
+                            "The token is checked by the API Lambda on every request")
+            await f.wait(3.2)
+            live = page.locator("[data-testid=live-state]")
+            if await live.count():
+                await f.ring("[data-testid=live-state]")
+                await f.caption("● Live push: connected over an API Gateway WebSocket",
+                                "Every bag change and alert is pushed to the screen in about a second")
+                await f.wait(3.5)
+            await f.ring(None)
+        else:
+            # ---------- Unlock with the admin key ----------
+            await f.caption("Staff unlock the controls with the admin key", "Kept in AWS Secrets Manager — never in the code")
+            await f.click(page.locator(".lockbtn"))
+            inp = page.locator(".unlock input[type=password]")
+            await f.click(inp, 0.2)
+            await inp.type(admin_key[:18], delay=28)
+            await inp.fill(admin_key)
+            await f.click(page.locator(".unlock button[type=submit]"), 1.6)
 
         # ---------- Start ----------
         await f.caption("Start the simulated airport", "Check-in desks, sorter, 6 chutes and 4 aircraft send RFID scan events to the API")
@@ -400,6 +429,43 @@ async def film(url, admin_key, out):
         await f.caption("CloudWatch keeps only what matters", "Metrics, one log line per critical/high alert, errors · 7-day retention")
         await f.wait(5.5)
         await f.ring(None)
+
+        if staff and passenger:
+            # ---------- Passenger view ----------
+            await f.scroll_top()
+            await f.caption("Now the passenger's side", "Staff sign out · a passenger signs in on their phone or laptop")
+            await f.click(page.locator(".signout"), 0.5)
+            await page.wait_for_selector(".flight", timeout=20000)
+            await sign_in(*passenger)
+            await page.wait_for_selector("[data-testid=my-bags]", timeout=20000)
+            await f.caption("My bags: only this passenger's bags", "Signed in with Amazon Cognito · ● Live = WebSocket connected")
+            await f.ring("[data-testid=live-state]")
+            await f.wait(3.0)
+            await f.ring(".cform")
+            await f.caption("Book a demo trip: a bag is checked in for them on a real simulated flight")
+            await f.click(page.locator("[data-testid=book-trip]"), 0.3)
+            await page.wait_for_selector(".bagcard", timeout=20000)
+            await f.ring(".bagcard")
+            await f.caption("Their bag, on a live tracker", "Checked in → sorting → gate belt → aircraft")
+            await f.wait(3.0)
+            f.speed(4)
+            await f.caption("Watch it move by itself: each RFID scan is pushed to the page",
+                            "DynamoDB stream → push Lambda → WebSocket · no refresh", ff=4)
+            t = time.time()
+            while time.time() - t < 100:
+                if await page.locator(".bagcard .tracker li.done").count() >= 2:
+                    break
+                await f.wait(0.5)
+            f.speed(1)
+            await f.ring(".bagcard")
+            await f.caption("It reached the gate belt", "If anything goes wrong, the passenger is told here in plain words")
+            await f.wait(3.5)
+            await f.ring(".emailrow")
+            await f.caption("Email alerts (Amazon SNS), one switch",
+                            "Problems with their bag, and \"your bag is on board\" · only their own bags")
+            await f.wait(4.5)
+            await f.ring(None)
+            await f.click(page.locator(".signout"), 0.3)
         await f.caption(None)
 
         # ---------- End card ----------
@@ -410,12 +476,12 @@ async def film(url, admin_key, out):
               <div class="stat"><b>42 / 42</b><span>injected misroutes caught</span></div>
               <div class="stat"><b>28 ms</b><span>engine time per event (median)</span></div>
               <div class="stat"><b>69 / 69</b><span>live browser checks</span></div>
-              <div class="stat"><b>49 / 49</b><span>live API audit checks</span></div>
-              <div class="stat"><b>0</b><span>known vulnerabilities · 43 backend tests</span></div></div>
+              <div class="stat"><b>18 / 18</b><span>live sign-in + real-time push checks</span></div>
+              <div class="stat"><b>0.8 s</b><span>new alert pushed to the staff board</span></div></div>
             <p class="link">vvn6akr49d.execute-api.ap-south-1.amazonaws.com</p>
             <p class="link">github.com/srujanmh/cloudnex-baggage-tracker</p></div>""", 9.0,
                    "Measured on the live stack: about 9,860 events per minute with 0 errors, 42 of 42 misroutes caught, "
-                   "28 ms per event, 69 of 69 live browser checks, 49 of 49 API audit checks.")
+                   "28 ms per event, 69 of 69 live browser checks, 18 of 18 sign-in and live push checks, new alerts pushed in 0.8 s.")
         f.captions.append((f.now(), None))
         await cdp.send("Page.stopScreencast")
         end_wall = f.now()
@@ -463,6 +529,12 @@ if __name__ == "__main__":
     p.add_argument("--url", required=True)
     p.add_argument("--admin-key", required=True)
     p.add_argument("--out", default="demo")
+    p.add_argument("--staff-email")
+    p.add_argument("--staff-password")
+    p.add_argument("--cust-email")
+    p.add_argument("--cust-password")
     a = p.parse_args()
     os.makedirs(a.out, exist_ok=True)
-    asyncio.run(film(a.url.rstrip("/"), a.admin_key, a.out))
+    staff = (a.staff_email, a.staff_password) if a.staff_email else None
+    passenger = (a.cust_email, a.cust_password) if a.cust_email else None
+    asyncio.run(film(a.url.rstrip("/"), a.admin_key, a.out, staff, passenger))

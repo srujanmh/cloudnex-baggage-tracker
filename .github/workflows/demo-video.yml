@@ -28,16 +28,36 @@ jobs:
         with:
           role-to-assume: ${{ env.ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+      - name: Throwaway staff + passenger accounts for the film
+        run: |
+          POOL=$(aws cloudformation describe-stacks --stack-name $STACK --query "Stacks[0].Outputs[?OutputKey=='UserPoolId'].OutputValue" --output text)
+          RUN=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}
+          make() { # who email name
+            PASS="Demo$(openssl rand -hex 10)a1"; echo "::add-mask::$PASS"
+            aws cognito-idp admin-create-user --user-pool-id $POOL --username "$2" --message-action SUPPRESS \
+              --user-attributes Name=email,Value="$2" Name=email_verified,Value=true Name=name,Value="$3" >/dev/null
+            aws cognito-idp admin-set-user-password --user-pool-id $POOL --username "$2" --password "$PASS" --permanent
+            echo "$1_EMAIL=$2" >> $GITHUB_ENV; echo "$1_PASS=$PASS" >> $GITHUB_ENV
+          }
+          make STAFF "ops.lead.$RUN@example.com" "Ops Lead"
+          make CUST "priya.sharma.$RUN@example.com" "Priya Sharma"
+          aws cognito-idp admin-add-user-to-group --user-pool-id $POOL --username "ops.lead.$RUN@example.com" --group-name staff
+          echo "POOL=$POOL" >> $GITHUB_ENV
       - name: Film the live site
         run: |
           URL=$(aws cloudformation describe-stacks --stack-name $STACK --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
           ADMIN=$(aws secretsmanager get-secret-value --secret-id $STACK/admin-key --query SecretString --output text)
           echo "::add-mask::$ADMIN"
-          python scripts/demo_video.py --url "$URL" --admin-key "$ADMIN" --out demo
+          python scripts/demo_video.py --url "$URL" --admin-key "$ADMIN" --out demo \
+            --staff-email "$STAFF_EMAIL" --staff-password "$STAFF_PASS" --cust-email "$CUST_EMAIL" --cust-password "$CUST_PASS"
           # leave a fresh running day for the judges
           curl -sf -X POST -H "X-Admin-Key: $ADMIN" "$URL/api/sim/reset" >/dev/null
           curl -sf -X POST -H "X-Admin-Key: $ADMIN" "$URL/api/sim/start" >/dev/null
           ls -la demo | grep -v frames
+      - name: Delete the throwaway accounts
+        if: always()
+        run: |
+          for e in "$STAFF_EMAIL" "$CUST_EMAIL"; do [ -n "$e" ] && aws cognito-idp admin-delete-user --user-pool-id "$POOL" --username "$e" || true; done
       - name: Publish to the demo-video branch
         run: |
           mkdir pub && cp demo/CloudNex-demo.mp4 demo/CloudNex-demo.srt pub/
