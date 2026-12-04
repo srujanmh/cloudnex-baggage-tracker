@@ -15,6 +15,11 @@ Parameters:
     Type: String
     Default: ""
     Description: Optional DR region for a DynamoDB global table replica (e.g. ap-south-2, must be enabled in your account).
+  UseKinesis:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "false"
+    Description: Stream events through Kinesis + a stream-processor Lambda. Keep false until a new account is verified for Kinesis; the API Lambda then runs the rules engine directly.
   EnableCdn:
     Type: String
     AllowedValues: ["true", "false"]
@@ -32,6 +37,7 @@ Conditions:
   NoDR: !Equals [!Ref DRRegion, ""]
   UseVpc: !Equals [!Ref DeployInVpc, "true"]
   UseCdn: !Equals [!Ref EnableCdn, "true"]
+  HasKinesis: !Equals [!Ref UseKinesis, "true"]
 
 Globals:
   Function:
@@ -45,7 +51,7 @@ Globals:
       Variables:
         APP_MODE: aws
         TABLE_NAME: !If [HasDR, !Ref GlobalBaggageTable, !Ref BaggageTable]
-        STREAM_NAME: !Ref EventStream
+        STREAM_NAME: !If [HasKinesis, !Ref EventStream, ""]
         ALERT_TOPIC_ARN: !Ref AlertTopic
     VpcConfig: !If
       - UseVpc
@@ -57,6 +63,7 @@ Resources:
   # ---------- Event streaming ----------
   EventStream:
     Type: AWS::Kinesis::Stream
+    Condition: HasKinesis
     Properties:
       StreamModeDetails: { StreamMode: ON_DEMAND }
       RetentionPeriodHours: 24
@@ -144,10 +151,13 @@ Resources:
       Policies:
         - DynamoDBCrudPolicy: { TableName: !If [HasDR, !Ref GlobalBaggageTable, !Ref BaggageTable] }
         - SNSPublishMessagePolicy: { TopicName: !GetAtt AlertTopic.TopicName }
-        - Statement:
-            - Effect: Allow
-              Action: [kinesis:PutRecord, kinesis:PutRecords]
-              Resource: !GetAtt EventStream.Arn
+        - !If
+          - HasKinesis
+          - Statement:
+              - Effect: Allow
+                Action: [kinesis:PutRecord, kinesis:PutRecords]
+                Resource: !GetAtt EventStream.Arn
+          - !Ref AWS::NoValue
       Events:
         Root:
           Type: HttpApi
@@ -158,6 +168,7 @@ Resources:
 
   StreamProcessorFunction:
     Type: AWS::Serverless::Function
+    Condition: HasKinesis
     Properties:
       Handler: app.handlers.stream_handler
       Policies:
@@ -353,6 +364,7 @@ Outputs:
     Condition: UseCdn
     Value: !Ref DashboardCDN
   StreamName:
+    Condition: HasKinesis
     Value: !Ref EventStream
   AlertTopicArn:
     Value: !Ref AlertTopic

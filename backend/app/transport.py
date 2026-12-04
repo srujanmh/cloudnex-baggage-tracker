@@ -2,7 +2,8 @@
 
 local: events go straight into the engine (same process).
 aws:   events are written to Kinesis; the Kinesis-triggered Lambda runs the
-       engine. Critical/high alerts are published to SNS.
+       engine. Without a stream (UseKinesis=false) the API Lambda runs the engine
+       directly against DynamoDB. Critical/high alerts are published to SNS.
 """
 import json
 import time
@@ -20,7 +21,7 @@ def publish_events(events):
     """Send a batch of events into the pipeline. Returns alerts raised (local mode only)."""
     for e in events:
         e.setdefault("ts", now_ms())
-    if C.MODE == "aws":
+    if C.MODE == "aws" and C.STREAM_NAME:
         import boto3
         k = boto3.client("kinesis")
         for i in range(0, len(events), 500):

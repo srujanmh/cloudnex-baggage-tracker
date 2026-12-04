@@ -63,3 +63,22 @@ def test_end_to_end_through_kinesis_and_dynamodb(aws):
     assert d["summary"]["MISROUTED"] == 1
     assert any(a["type"] == "MISROUTE" for a in d["alerts"])
     assert c.post("/api/sim/step").status_code == 200
+
+
+def test_direct_mode_without_kinesis(aws, monkeypatch):
+    """UseKinesis=false: the API Lambda runs the engine straight against DynamoDB."""
+    from fastapi.testclient import TestClient
+    from app import config as C
+    from app.api import app
+    monkeypatch.setattr(C, "STREAM_NAME", "")
+    c = TestClient(app)
+    c.post("/api/sim/reset")
+    fid = c.get("/api/dashboard").json()["flights"][0]["flight_id"]
+    c.post("/api/events", json={"type": "BAG_CHECKED", "tag_id": "D1", "passenger_id": "P9",
+                                "flight_id": fid, "reader_id": "CHK-2"})
+    c.post("/api/events", json={"type": "SCAN", "tag_id": "D1", "reader_id": "SORT-A"})
+    r = c.post("/api/events", json={"type": "SCAN", "tag_id": "D1", "reader_id": "MU-05"}).json()
+    assert r["alerts"][0]["type"] == "MISROUTE"
+    for _ in range(3):
+        assert c.post("/api/sim/step").status_code == 200
+    assert c.get("/api/dashboard").json()["summary"]["total_bags"] >= 1
