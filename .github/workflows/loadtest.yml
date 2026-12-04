@@ -35,7 +35,8 @@ jobs:
           echo "::add-mask::$INGEST"; echo "::add-mask::$ADMIN"
           echo "API=$URL" >> $GITHUB_ENV; echo "INGEST=$INGEST" >> $GITHUB_ENV; echo "ADMIN=$ADMIN" >> $GITHUB_ENV
       - name: Fresh day so flights are open
-        run: curl -sf -X POST -H "X-Admin-Key: $ADMIN" "$API/api/sim/reset" > /dev/null
+        run: |
+          curl -sf -X POST -H "X-Admin-Key: $ADMIN" "$API/api/sim/reset" > /dev/null
       - name: Run load test
         run: python3 scripts/loadtest.py --api "$API" --key "$INGEST" --rate ${{ inputs.rate }} --seconds ${{ inputs.seconds }} --summary summary.md
       - name: Publish result
@@ -45,4 +46,5 @@ jobs:
           cat summary.md || true
       - name: Clean up demo data
         if: always()
-        run: curl -sf -X POST -H "X-Admin-Key: $ADMIN" "$API/api/sim/reset" > /dev/null || true
+        run: |
+          curl -sf -X POST -H "X-Admin-Key: $ADMIN" "$API/api/sim/reset" > /dev/null || true
