@@ -8,3 +8,4 @@ __pycache__/
 samconfig.toml
 .DS_Store
 .build/
+backend/static/

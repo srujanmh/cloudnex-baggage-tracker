@@ -18,8 +18,8 @@ Parameters:
   EnableCdn:
     Type: String
     AllowedValues: ["true", "false"]
-    Default: "true"
-    Description: Host the dashboard on S3 + CloudFront. Set false for new accounts still under verification (host the dashboard on Vercel instead).
+    Default: "false"
+    Description: Also host the dashboard on S3 + CloudFront (the API Lambda always serves it too). Set false for new accounts still under verification (host the dashboard on Vercel instead).
   DeployInVpc:
     Type: String
     AllowedValues: ["true", "false"]
@@ -149,6 +149,9 @@ Resources:
               Action: [kinesis:PutRecord, kinesis:PutRecords]
               Resource: !GetAtt EventStream.Arn
       Events:
+        Root:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: "/", Method: GET }
         Proxy:
           Type: HttpApi
           Properties: { ApiId: !Ref HttpApi, Path: "/{proxy+}", Method: ANY }
@@ -337,7 +340,7 @@ Resources:
 
 Outputs:
   ApiUrl:
-    Description: Base URL of the API (use as VITE_API_URL)
+    Description: Dashboard + API base URL (dashboard at /, API at /api)
     Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
   DashboardUrl:
     Condition: UseCdn

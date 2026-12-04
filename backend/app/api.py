@@ -1,6 +1,7 @@
 """FastAPI service: ingestion endpoint for the edge, read API for the dashboard,
 and simulator controls. Runs locally with uvicorn or on Lambda through Mangum."""
 import asyncio
+import os
 from typing import List, Optional, Union
 
 from fastapi import FastAPI, HTTPException
@@ -134,3 +135,11 @@ def sim_inject(kind: str, flight_id: Optional[str] = None):
 @app.post("/api/flights/{flight_id}/close")
 def close_flight(flight_id: str):
     return simulator.inject("close_flight", flight_id)
+
+
+# Serve the built dashboard from the same Lambda when it is bundled (AWS deploy),
+# so the whole app lives at one URL without CloudFront.
+_static = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "static")
+if os.path.isdir(_static):
+    from fastapi.staticfiles import StaticFiles
+    app.mount("/", StaticFiles(directory=_static, html=True), name="dashboard")

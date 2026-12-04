@@ -1,0 +1,68 @@
+name: deploy-aws
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["backend/**", "frontend/**", "template.yaml", ".github/workflows/deploy.yml"]
+
+permissions:
+  id-token: write   # GitHub OIDC -> AWS role, no stored access keys
+  contents: read
+
+concurrency: { group: deploy-aws, cancel-in-progress: false }
+
+env:
+  AWS_REGION: ap-south-1
+  STACK: cloudnex-baggage
+  ROLE_ARN: arn:aws:iam::359428598892:role/cloudnex-github-deploy
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - uses: aws-actions/setup-sam@v2
+        with: { use-installer: true }
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Build dashboard (served by the API Lambda at /)
+        run: cd frontend && npm ci && npm run build
+
+      - name: Package Lambda (arm64)
+        run: |
+          mkdir -p .build/lambda
+          pip install -r backend/requirements.txt --target .build/lambda \
+            --platform manylinux2014_aarch64 --implementation cp --python-version 3.12 --only-binary=:all: --quiet
+          cp -r backend/app .build/lambda/
+          cp -r frontend/dist .build/lambda/static
+          sed 's#CodeUri: backend/#CodeUri: lambda/#' template.yaml > .build/template.yaml
+
+      - name: Deploy stack
+        run: |
+          sam deploy --template-file .build/template.yaml --stack-name $STACK --region $AWS_REGION \
+            --resolve-s3 --capabilities CAPABILITY_IAM --no-confirm-changeset --no-fail-on-empty-changeset \
+            --parameter-overrides EnableCdn=false
+
+      - name: Smoke test and summary
+        run: |
+          URL=$(aws cloudformation describe-stacks --stack-name $STACK --region $AWS_REGION \
+            --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
+          curl -sf "$URL/api/health"
+          curl -sf -X POST "$URL/api/sim/reset" > /dev/null
+          curl -sf "$URL/" | grep -q 'id="root"'
+          echo "### Live app: $URL" >> $GITHUB_STEP_SUMMARY
+          echo "Dashboard + API: $URL"
+
+      - name: Show stack errors on failure
+        if: failure()
+        run: |
+          aws cloudformation describe-stack-events --stack-name $STACK --region $AWS_REGION \
+            --query "StackEvents[?contains(ResourceStatus,'FAILED')].[LogicalResourceId,ResourceStatusReason]" \
+            --output table || true
