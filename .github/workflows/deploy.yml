@@ -15,6 +15,9 @@ env:
   AWS_REGION: ap-south-1
   STACK: cloudnex-baggage
   ROLE_ARN: arn:aws:iam::359428598892:role/cloudnex-github-deploy
+  # Switches kept as repository variables (Settings -> Secrets and variables -> Actions -> Variables)
+  USE_KINESIS: ${{ vars.USE_KINESIS || 'false' }}
+  ENABLE_CDN: ${{ vars.ENABLE_CDN || 'false' }}
 
 jobs:
   deploy:
@@ -53,7 +56,18 @@ jobs:
           fi
           sam deploy --template-file .build/template.yaml --stack-name $STACK --region $AWS_REGION \
             --resolve-s3 --capabilities CAPABILITY_IAM --no-confirm-changeset --no-fail-on-empty-changeset \
-            --parameter-overrides EnableCdn=false UseKinesis=${USE_KINESIS:-false}
+            --parameter-overrides EnableCdn=$ENABLE_CDN UseKinesis=$USE_KINESIS
+
+      - name: Publish dashboard to S3 + CloudFront
+        if: env.ENABLE_CDN == 'true'
+        run: |
+          out() { aws cloudformation describe-stacks --stack-name $STACK --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
+          URL=$(out ApiUrl); BUCKET=$(out DashboardBucketName); DIST=$(out DistributionId)
+          (cd frontend && VITE_API_URL=$URL npm run build)
+          aws s3 sync frontend/dist s3://$BUCKET --delete --exclude index.html --cache-control "public,max-age=31536000,immutable"
+          aws s3 cp frontend/dist/index.html s3://$BUCKET/index.html --cache-control "no-cache"
+          aws cloudfront create-invalidation --distribution-id $DIST --paths "/*" --query Invalidation.Id --output text
+          echo "### CloudFront dashboard: $(out DashboardUrl)" >> $GITHUB_STEP_SUMMARY
 
       - name: Smoke test and summary
         run: |

@@ -55,6 +55,37 @@ def main():
 
     # ---------- Reads (public) ----------
     c, b = req("/api/health")
+    stream = bool(b.get("stream")) if isinstance(b, dict) else False
+
+    def got(resp, kind, tag, timeout=15):
+        """Alerts of this kind for this tag. Direct mode: in the reply. Kinesis mode: they
+        arrive through the stream Lambda a moment later, so read them back."""
+        if not stream:
+            return [x for x in (resp or {}).get("alerts", []) if x["type"] == kind]
+        end = time.time() + timeout
+        while time.time() < end:
+            hits = [x for x in req("/api/alerts?limit=200")[1] if x["type"] == kind and x.get("tag_id") == tag]
+            if hits:
+                return hits
+            time.sleep(0.7)
+        return []
+
+    def bag_status(tag, want, timeout=15):
+        end = time.time() + (timeout if stream else 0)
+        while True:
+            st = req(f"/api/bags/{tag}")[1].get("status")
+            if st == want or time.time() >= end:
+                return st
+            time.sleep(0.7)
+
+    def until(fn, timeout=20):
+        end = time.time() + (timeout if stream else 0)
+        while True:
+            v = fn()
+            if v or time.time() >= end:
+                return v
+            time.sleep(0.7)
+
     check("GET /api/health", c == 200 and b.get("ok") and b.get("mode") == a.expect_mode and b.get("auth") is True, b)
     c, b = req("/api/layout")
     check("GET /api/layout", c == 200 and isinstance(b, dict) and b, list(b)[:6] if isinstance(b, dict) else b)
@@ -113,30 +144,34 @@ def main():
     c, b = req("/api/events", "POST", good, INGEST)
     check("check-in accepted (ingest key)", c == 200 and b.get("accepted") == 1, b)
     c, b = req("/api/events", "POST", good, INGEST)
-    check("replayed check-in raises nothing", c == 200 and not b.get("alerts"), b.get("alerts"))
+    if stream:
+        time.sleep(4)
+    mine = [x for x in req("/api/alerts?limit=200")[1] if x.get("tag_id") == "AUDIT01"]
+    check("replayed check-in raises nothing", c == 200 and not b.get("alerts") and not mine, mine)
     c, b = req("/api/events", "POST", {**good, "passenger_id": "OTHER9"}, INGEST)
-    check("same tag for another passenger -> DUPLICATE_TAG", any(x["type"] == "DUPLICATE_TAG" for x in b.get("alerts", [])), b)
+    check("same tag for another passenger -> DUPLICATE_TAG", got(b, "DUPLICATE_TAG", "AUDIT01"), b)
     c, b = req("/api/events", "POST", [{"type": "SCAN", "tag_id": "AUDIT01", "reader_id": "SORT-A"},
                                        {"type": "SCAN", "tag_id": "AUDIT01", "reader_id": wrong_chute}], INGEST)
-    check("wrong chute -> MISROUTE with a reroute", any(x["type"] == "MISROUTE" for x in b.get("alerts", [])), b.get("alerts"))
+    check("wrong chute -> MISROUTE with a reroute", got(b, "MISROUTE", "AUDIT01"), b.get("alerts"))
+    bag_status("AUDIT01", "MISROUTED")
     c, b = req("/api/bags/AUDIT01")
     check("bag shows MISROUTED with the reroute path", c == 200 and b.get("status") == "MISROUTED"
           and b.get("route", [])[-2:] == [chute, f"LOAD-{fid}"], b.get("route"))
     c, b = req("/api/events", "POST", [{"type": "SCAN", "tag_id": "AUDIT01", "reader_id": "SORT-A"},
                                        {"type": "SCAN", "tag_id": "AUDIT01", "reader_id": chute},
                                        {"type": "SCAN", "tag_id": "AUDIT01", "reader_id": f"LOAD-{fid}"}], INGEST)
-    check("follow the reroute to the aircraft", req("/api/bags/AUDIT01")[1].get("status") == "LOADED")
+    check("follow the reroute to the aircraft", bag_status("AUDIT01", "LOADED") == "LOADED")
     other = flights[1]["flight_id"]
     c, b = req("/api/events", "POST", {"type": "SCAN", "tag_id": "AUDIT01", "reader_id": f"LOAD-{other}"}, INGEST)
-    check("loaded at another aircraft -> WRONG_AIRCRAFT", any(x["type"] == "WRONG_AIRCRAFT" for x in b.get("alerts", [])),
+    check("loaded at another aircraft -> WRONG_AIRCRAFT", got(b, "WRONG_AIRCRAFT", "AUDIT01"),
           b.get("alerts"))
     c, b = req("/api/events", "POST", {"type": "SCAN", "tag_id": "GHOSTTAG9", "reader_id": "SORT-A"}, INGEST)
-    check("unknown tag -> UNKNOWN_TAG", any(x["type"] == "UNKNOWN_TAG" for x in b.get("alerts", [])), b.get("alerts"))
+    check("unknown tag -> UNKNOWN_TAG", got(b, "UNKNOWN_TAG", "GHOSTTAG9"), b.get("alerts"))
     c, b = req("/api/events", "POST", [
         {"type": "BAG_CHECKED", "tag_id": "AUDIT02", "passenger_id": "PAUD2", "passenger_name": "Skip Read",
          "flight_id": fid, "reader_id": "CHK-2"},
         {"type": "SCAN", "tag_id": "AUDIT02", "reader_id": chute}], INGEST)
-    check("skipped reader -> NO_READ", any(x["type"] == "NO_READ" for x in b.get("alerts", [])), b.get("alerts"))
+    check("skipped reader -> NO_READ", got(b, "NO_READ", "AUDIT02"), b.get("alerts"))
     c, b = req("/api/events", "POST", {"type": "BOARDED", "passenger_id": "PAUD2", "flight_id": fid}, INGEST)
     check("boarding accepted", c == 200, b)
 
@@ -146,22 +181,25 @@ def main():
         {"type": "SCAN", "tag_id": "AUDIT04", "reader_id": "SORT-A"},
         {"type": "SCAN", "tag_id": "AUDIT04", "reader_id": chute},
         {"type": "SCAN", "tag_id": "AUDIT04", "reader_id": f"LOAD-{fid}"}], INGEST)
-    check("clean journey raises no alerts and ends LOADED", c == 200 and not b.get("alerts")
-          and req("/api/bags/AUDIT04")[1].get("status") == "LOADED", b.get("alerts"))
+    st = bag_status("AUDIT04", "LOADED")
+    clean = not [x for x in req("/api/alerts?limit=200")[1] if x.get("tag_id") == "AUDIT04"]
+    check("clean journey raises no alerts and ends LOADED", c == 200 and not b.get("alerts") and clean and st == "LOADED", st)
 
     # ---------- Gate close and reconciliation ----------
     c, b = req(f"/api/flights/{fid}/close", "POST", headers=ADMIN)
     check("gate close (admin)", c == 200 and b.get("ok") is not False, b)
+    until(lambda: next((f for f in req("/api/dashboard")[1]["flights"] if f["flight_id"] == fid), {}).get("status") == "CLOSED")
+    until(lambda: {"UNACCOMPANIED_BAG", "MISSED_FLIGHT"} <= {x["type"] for x in req("/api/dashboard")[1]["alerts"]})
     c, d = req("/api/dashboard")
     types = {x["type"] for x in d["alerts"]}
     check("no-board passenger's loaded bag -> UNACCOMPANIED_BAG", "UNACCOMPANIED_BAG" in types, sorted(types))
-    check("bag on the wrong aircraft is held, not offloaded", req("/api/bags/AUDIT01")[1].get("status") == "HELD",
+    check("bag on the wrong aircraft is held, not offloaded", bag_status("AUDIT01", "HELD") == "HELD",
           req("/api/bags/AUDIT01")[1].get("status"))
     check("boarded passenger's unloaded bag -> MISSED_FLIGHT", "MISSED_FLIGHT" in types, sorted(types))
     c, b = req(f"/api/flights/{fid}/close", "POST", headers=ADMIN)
     check("closing twice refused politely", c == 200 and b.get("ok") is False, b)
     c, b = req("/api/events", "POST", {**good, "tag_id": "AUDIT03", "passenger_id": "PAUD3"}, INGEST)
-    check("check-in after close -> LATE_CHECKIN", any(x["type"] == "LATE_CHECKIN" for x in b.get("alerts", [])), b.get("alerts"))
+    check("check-in after close -> LATE_CHECKIN", got(b, "LATE_CHECKIN", "AUDIT03"), b.get("alerts"))
     c, b = req("/api/flights/ZZ-0000/close", "POST", headers=ADMIN)
     check("closing an unknown flight refused", c == 200 and b.get("ok") is False, b)
     check("malformed flight id -> 422", req("/api/flights/bad%20id/close", "POST", headers=ADMIN)[0] == 422)
