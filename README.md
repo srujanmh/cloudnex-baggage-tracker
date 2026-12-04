@@ -2,9 +2,31 @@
 
 **Team Void · GM University**
 
-**Live on AWS (ap-south-1):** https://vvn6akr49d.execute-api.ap-south-1.amazonaws.com
+## Quick links
 
-GitHub Actions deploys every push to `main`. It signs in to AWS through an OIDC role, so no access keys are stored.
+| What | Link |
+|---|---|
+| **Live dashboard** (view-only; unlock with the admin key) | https://vvn6akr49d.execute-api.ap-south-1.amazonaws.com |
+| CloudWatch ops dashboard (AWS sign-in) | https://ap-south-1.console.aws.amazon.com/cloudwatch/home?region=ap-south-1#dashboards/dashboard/cloudnex-baggage-ops |
+| CloudWatch alarms (AWS sign-in) | https://ap-south-1.console.aws.amazon.com/cloudwatch/home?region=ap-south-1#alarmsV2:?search=cloudnex-baggage |
+| Live CloudWatch figures as JSON | https://vvn6akr49d.execute-api.ap-south-1.amazonaws.com/api/cloudwatch |
+| Repository | https://github.com/srujanmh/cloudnex-baggage-tracker |
+| Deploys, tests and audits | https://github.com/srujanmh/cloudnex-baggage-tracker/actions |
+| Admin key / ingest key | AWS Secrets Manager → `cloudnex-baggage/admin-key` · `cloudnex-baggage/ingest-key` → *Retrieve secret value* |
+
+Region: **ap-south-1 (Mumbai)** · Stack: **`cloudnex-baggage`** · GitHub Actions deploys every push to `main`, signing in to AWS through an OIDC role, so no access keys are stored.
+
+## Status (4 Dec 2026)
+
+| Check | Result |
+|---|---|
+| Backend tests | 43 / 43 passed |
+| Lint (ruff) · known vulnerabilities (pip-audit, npm audit) | clean · none |
+| Browser test, local / live site | 61 / 61 · 69 / 69 passed |
+| AWS resource audit (`audit` workflow) | 41 passed, 0 failed |
+| Live API audit: every endpoint, key, validation rule and alert type | 49 / 49 passed |
+| Load test | ≈9,860 events/min, 0 errors, 42 / 42 misroutes caught |
+| Waiting on AWS account verification | Kinesis, CloudFront hosting, DR replica |
 
 RFID scan events from airport conveyors are streamed to AWS, where a rules engine tracks every bag against its planned route and its passenger's boarding status. Staff get alerts within seconds when a bag is misrouted, stuck, on the wrong aircraft, or belongs to a passenger who never boarded.
 
@@ -174,9 +196,10 @@ curl -X POST $API/api/events \
 
 ```
 cd backend && python -m pytest -q          # 43 tests
-python scripts/e2e_dom_check.py --url http://localhost:5173   # 61 browser checks locally, 69 on AWS
+python scripts/e2e_dom_check.py --url http://localhost:5173 --admin-key <key>   # 61 browser checks locally, 69 on AWS
+python scripts/api_audit.py --url <api-url> --admin-key <key> --ingest-key <key>   # 49 live API checks
 ```
 
 - **Backend (43):** rules engine (every alert type, replays, out-of-order reads, gate-close idempotency, write conflicts), API auth on every write route, payload validation, simulator start/stop/auto-stop and locking, and AWS paths on moto (Secrets Manager, Kinesis → stream Lambda → DynamoDB, CloudWatch metrics/alarms/logs read-back, and that only metrics and WARN/ERROR lines are logged).
 - **Browser (Playwright):** every panel and map element, the CloudWatch panel (live tiles, alarms, Lambda rows, alert lines arriving in the log), view-only mode, unlock, live simulation, each injected anomaly and its alert, filters, resolve, gate close and reconciliation, phone layout, and no console errors.
-- CI (`ci`) runs both on every push; `e2e-live` runs the browser checks against the deployed site; `loadtest` measures throughput on demand.
+- CI (`ci`) runs the tests, lint and vulnerability scans on every push; `e2e-live` runs the browser checks against the deployed site after each deploy; `audit` checks every AWS resource and every live endpoint; `loadtest` measures throughput. Run the last two from the Actions tab.
