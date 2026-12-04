@@ -7,3 +7,4 @@ __pycache__/
 .env
 samconfig.toml
 .DS_Store
+.build/
