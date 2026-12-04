@@ -72,7 +72,7 @@ def test_end_to_end_through_kinesis_and_dynamodb(aws):
     from app.store import get_store
     c = TestClient(app)
     assert c.post("/api/sim/reset", headers=ADMIN).json()["ok"]
-    fid = c.get("/api/dashboard").json()["flights"][0]["flight_id"]
+    fid = c.get("/api/dashboard", headers=ADMIN).json()["flights"][0]["flight_id"]
     ev = {"type": "BAG_CHECKED", "tag_id": "T1", "passenger_id": "P1", "passenger_name": "Asha",
           "flight_id": fid, "reader_id": "CHK-1"}
     assert c.post("/api/events", json=ev, headers=INGEST).json()["accepted"] == 1
@@ -82,7 +82,7 @@ def test_end_to_end_through_kinesis_and_dynamodb(aws):
     c.post("/api/events", json={"type": "SCAN", "tag_id": "T1", "reader_id": "SORT-A"}, headers=INGEST)
     c.post("/api/events", json={"type": "SCAN", "tag_id": "T1", "reader_id": "MU-05"}, headers=INGEST)
     _drain(aws)  # replays the whole stream: earlier events must be harmless the second time
-    d = c.get("/api/dashboard").json()
+    d = c.get("/api/dashboard", headers=ADMIN).json()
     assert d["summary"]["MISROUTED"] == 1 and d["summary"]["total_bags"] == 1
     assert [a["type"] for a in d["alerts"]].count("MISROUTE") == 1
 
@@ -95,7 +95,7 @@ def test_direct_mode_without_kinesis(aws, monkeypatch):
     monkeypatch.setattr(C, "STREAM_NAME", "")
     c = TestClient(app)
     c.post("/api/sim/reset", headers=ADMIN)
-    fid = c.get("/api/dashboard").json()["flights"][0]["flight_id"]
+    fid = c.get("/api/dashboard", headers=ADMIN).json()["flights"][0]["flight_id"]
     c.post("/api/events", json={"type": "BAG_CHECKED", "tag_id": "D1", "passenger_id": "P9",
                                 "flight_id": fid, "reader_id": "CHK-2"}, headers=INGEST)
     c.post("/api/events", json={"type": "SCAN", "tag_id": "D1", "reader_id": "SORT-A"}, headers=INGEST)

@@ -225,3 +225,15 @@ button.linkish { background: none; border: none; color: var(--cyan); padding: 6p
 .roletab.on, .roletab.on:hover { border-color: var(--teal); background: #0D2A27; color: var(--text); box-shadow: 0 0 0 2px rgba(45,212,191,.25); }
 .roletab.on b { color: var(--teal); }
 @media (max-width: 640px) { .roletab { padding: 10px; gap: 8px; } .roletab .ico { font-size: 20px; } .roletab small { display: none; } }
+
+/* ---- Sign-in page (first screen) ---- */
+.authwrap { max-width: 980px; margin: 28px auto 0; }
+.authintro h2 { font-size: 26px; margin: 0 0 12px; }
+.authpaths { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 4px; }
+.authpaths > div { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+.authpaths b { display: block; margin-bottom: 4px; }
+.authpaths span { color: var(--muted); font-size: 13px; }
+.keybox { margin-top: 14px; color: var(--muted); font-size: 13px; }
+.keybox summary { cursor: pointer; padding: 6px 0; }
+.authtoast { display: inline-block; margin-top: 10px; }
+@media (max-width: 640px) { .authpaths { grid-template-columns: 1fr; } .authintro h2 { font-size: 21px; } }

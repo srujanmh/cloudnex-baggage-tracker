@@ -1,14 +1,13 @@
 """Real-time updates.
 
 * WebSocket ($connect / $disconnect / $default) through API Gateway. A browser
-  connects to wss://.../live?token=<Cognito ID token>. With a valid staff token
-  the connection is "staff", with a customer token "customer", with no token
-  "viewer" (the public view-only board). A token that is present but invalid is
-  refused. Connections are kept in DynamoDB (CONN#<id>).
+  connects to wss://.../live?token=<Cognito ID token>. A staff token makes a
+  "staff" connection, a passenger token a "customer" one; without a valid token
+  the connection is refused. Connections are kept in DynamoDB (CONN#<id>).
 
 * DynamoDB stream -> stream_batch(): every change to a bag and every new alert
   is pushed within about a second:
-    - staff and viewers get {"kind": "update", "alerts": [...]} (no passenger names)
+    - staff get {"kind": "update", "alerts": [...]}
     - each customer gets {"kind": "mine", ...} only when one of THEIR bags changed
   Customers who switched on email alerts also get an SNS email about problems
   with their bag and when it is loaded. Messages are filtered per customer by
@@ -36,10 +35,9 @@ def ws_route(event, store=None):
     if route == "$connect":
         token = (event.get("queryStringParameters") or {}).get("token")
         user = identity.verify(token) if token else None
-        if token and not user:
-            return {"statusCode": 401, "body": "invalid or expired sign-in"}
-        store.put_connection({"conn_id": conn_id, "role": user.role if user else "viewer",
-                              "sub": user.sub if user else "", "at": int(time.time() * 1000)})
+        if not user:
+            return {"statusCode": 401, "body": "sign in first"}
+        store.put_connection({"conn_id": conn_id, "role": user.role, "sub": user.sub, "at": int(time.time() * 1000)})
         return {"statusCode": 200, "body": "connected"}
     if route == "$disconnect":
         store.delete_connection(conn_id)
@@ -111,7 +109,7 @@ def stream_batch(records, store=None, ws=None, sns=None):
         ws = ws or _ws_client()
         update = json.dumps({"kind": "update", "bags": len(bags), "alerts": [_slim_alert(a) for a in alerts]})
         for c in conns:
-            if c["role"] in ("staff", "viewer"):
+            if c["role"] == "staff":
                 body = update
             elif c.get("sub") in per_customer:
                 mine = per_customer[c["sub"]]

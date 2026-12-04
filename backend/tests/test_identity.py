@@ -99,7 +99,7 @@ def test_claim_needs_the_right_surname(app):
 
 def test_trip_rejected_for_closed_or_unknown_flight(app):
     assert app.post("/api/me/trip", json={"flight_id": "ZZ-1"}, headers=bearer(CUST)).json()["ok"] is False
-    fid = app.get("/api/dashboard").json()["flights"][0]["flight_id"]
+    fid = app.get("/api/dashboard", headers=bearer(STAFF)).json()["flights"][0]["flight_id"]
     app.post(f"/api/flights/{fid}/close", headers=bearer(STAFF))
     r = app.post("/api/me/trip", json={"flight_id": fid}, headers=bearer(CUST)).json()
     assert r["ok"] is False and "closed" in r["reason"]
@@ -107,15 +107,14 @@ def test_trip_rejected_for_closed_or_unknown_flight(app):
     assert app.post("/api/me/trip", json={"flight_id": fid, "x": 1}, headers=bearer(CUST)).status_code == 422
 
 
-def test_public_board_hides_surnames_staff_sees_them(app):
+def test_board_is_for_staff_only(app):
     for _ in range(12):
         app.post("/api/sim/step", headers=bearer(STAFF))
+    assert app.get("/api/dashboard").status_code == 401                       # nobody signed in
+    assert app.get("/api/dashboard", headers=bearer(CUST)).status_code == 401  # a passenger sees only /api/me
+    assert app.get("/api/alerts", headers=bearer(CUST)).status_code == 401
     staff_names = {b["passenger_name"] for b in app.get("/api/dashboard", headers=bearer(STAFF)).json()["bags"]}
-    public_names = {b["passenger_name"] for b in app.get("/api/dashboard").json()["bags"]}
-    assert any(len(n.split()[-1]) > 2 for n in staff_names)
-    assert public_names and all(n.endswith(".") for n in public_names)
-    cust_names = {b["passenger_name"] for b in app.get("/api/dashboard", headers=bearer(CUST)).json()["bags"]}
-    assert all(n.endswith(".") for n in cust_names)  # a customer token is not staff
+    assert any(len(n.split()[-1]) > 2 for n in staff_names)                    # staff see full names
 
 
 def test_email_alerts_switch_locally(app):

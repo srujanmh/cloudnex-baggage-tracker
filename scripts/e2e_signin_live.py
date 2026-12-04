@@ -38,7 +38,7 @@ def wait_for(fn, seconds, step=0.5):
 
 
 def sign_in(page, email, password, role="passenger"):
-    page.click(".lockbtn")
+    page.wait_for_selector("[data-testid=authpage]", timeout=30000)
     page.click(f"[data-testid=role-{role}]")
     page.fill("[data-testid=signin] input[type=email]", email)
     page.fill("[data-testid=signin] input[type=password]", password)
@@ -61,17 +61,18 @@ def main():
         page.request.post(f"{url}/api/sim/start", headers={"X-Admin-Key": a.admin_key})
 
         page.goto(url)
-        page.wait_for_selector(".flight", timeout=30000)
+        page.wait_for_selector("[data-testid=authpage]", timeout=30000)
         cfg = page.evaluate("fetch('/api/config').then(r => r.json())")
         check("config offers Cognito sign-in and a WebSocket", cfg.get("cognito") and str(cfg.get("wsUrl", "")).startswith("wss://"),
               cfg)
-        check("public board connects for live push as a viewer",
-              wait_for(lambda: page.inner_text("[data-testid=live-state]").strip().endswith("Live push"), 20),
-              page.inner_text("[data-testid=live-state]"))
-        names = page.evaluate("fetch('/api/dashboard').then(r => r.json()).then(d => d.bags.map(b => b.passenger_name))")
-        check("public board hides surnames", all(n.endswith(".") for n in names), names[:3])
-        check("/api/me refused without sign-in",
-              page.evaluate("fetch('/api/me').then(r => r.status)") == 401)
+        check("the sign-in page is the first screen (no board)", page.query_selector(".flight") is None
+              and page.is_visible("[data-testid=role-passenger]") and page.is_visible("[data-testid=role-staff]"))
+        statuses = page.evaluate("Promise.all(['/api/dashboard', '/api/cloudwatch', '/api/alerts', '/api/me'].map(p => fetch(p).then(r => r.status)))")
+        check("board, CloudWatch, alerts and My bags all refused without sign-in", statuses == [401, 401, 401, 401], statuses)
+        anon = page.evaluate("""(u) => new Promise(res => { const ws = new WebSocket(u);
+              ws.onopen = () => { res('opened'); ws.close() }; ws.onclose = () => res('refused'); setTimeout(() => res('timeout'), 8000) })""",
+                             cfg["wsUrl"])
+        check("WebSocket refuses a connection without sign-in", anon == "refused", anon)
         refused = page.evaluate("""(u) => new Promise(res => { const ws = new WebSocket(u + '?token=not-a-token');
               ws.onopen = () => { res('opened'); ws.close() }; ws.onclose = () => res('refused'); setTimeout(() => res('timeout'), 8000) })""",
                                 cfg["wsUrl"])
@@ -84,12 +85,12 @@ def main():
               page.inner_text(".smsg"))
         check("...and nobody is signed in", page.query_selector(".who") is None)
         page.reload()
-        page.wait_for_selector(".flight", timeout=30000)
+        page.wait_for_selector("[data-testid=authpage]", timeout=30000)
         sign_in(page, a.staff_email, a.staff_password, "passenger")
         page.wait_for_selector(".smsg.bad", timeout=20000)
         check("staff account refused on the Passenger side", "staff account" in page.inner_text(".smsg"), page.inner_text(".smsg"))
         page.reload()
-        page.wait_for_selector(".flight", timeout=30000)
+        page.wait_for_selector("[data-testid=authpage]", timeout=30000)
 
         # ---------- staff access code ----------
         bad = page.evaluate("fetch('/api/staff/verify-code', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({code: 'WRONG-CODE-1'})}).then(r => r.json())")
@@ -111,7 +112,7 @@ def main():
         check("new staff with the right code join the staff group directly", joined["wrong"] == 403 and joined["right"] == 200
               and "staff" in joined["groups"] and joined["step"] == 200, joined)
         page.click(".signout")
-        page.wait_for_selector(".flight", timeout=20000)
+        page.wait_for_selector("[data-testid=authpage]", timeout=20000)
 
         # ---------- passenger ----------
         sign_in(page, a.cust_email, a.cust_password)
@@ -132,10 +133,12 @@ def main():
               return fetch('/api/me', {headers: {Authorization: 'Bearer ' + s.idToken}}).then(r => r.json()) }""")
         check("/api/me shows only this passenger's bag", [x["tag_id"] for x in me["bags"]] == [tag], [x["tag_id"] for x in me["bags"]])
         staff_api = page.evaluate("""async (u) => { const s = JSON.parse(localStorage.getItem('cloudnex-session'));
-              return fetch(u + '/api/sim/step', {method: 'POST', headers: {Authorization: 'Bearer ' + s.idToken}}).then(r => r.status) }""", url)
-        check("passenger token cannot use staff routes", staff_api == 401, staff_api)
+              const h = {headers: {Authorization: 'Bearer ' + s.idToken}};
+              return [await fetch(u + '/api/sim/step', {method: 'POST', ...h}).then(r => r.status),
+                      await fetch(u + '/api/dashboard', h).then(r => r.status)] }""", url)
+        check("passenger token cannot use staff routes or read the ops board", staff_api == [401, 401], staff_api)
         page.click(".signout")
-        page.wait_for_selector(".flight", timeout=20000)
+        page.wait_for_selector("[data-testid=authpage]", timeout=20000)
 
         # ---------- staff ----------
         sign_in(page, a.staff_email, a.staff_password, "staff")

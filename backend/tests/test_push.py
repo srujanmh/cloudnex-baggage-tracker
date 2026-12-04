@@ -58,14 +58,14 @@ def connect(store, cid, tok=None):
 def test_connect_rules(env):
     assert connect(env, "staff1", STAFF)["statusCode"] == 200
     assert connect(env, "cust1", CUST)["statusCode"] == 200
-    assert connect(env, "viewer1")["statusCode"] == 200
+    assert connect(env, "anon1")["statusCode"] == 401                    # sign in first
     assert connect(env, "bad1", "garbage")["statusCode"] == 401
     assert connect(env, "old1", token(exp_in=-300))["statusCode"] == 401
     roles = {c["conn_id"]: c["role"] for c in env.list_connections()}
-    assert roles == {"staff1": "staff", "cust1": "customer", "viewer1": "viewer"}
+    assert roles == {"staff1": "staff", "cust1": "customer"}
     from app.push import ws_route
-    ws_route({"requestContext": {"routeKey": "$disconnect", "connectionId": "viewer1"}}, env)
-    assert "viewer1" not in {c["conn_id"] for c in env.list_connections()}
+    ws_route({"requestContext": {"routeKey": "$disconnect", "connectionId": "cust1"}}, env)
+    assert "cust1" not in {c["conn_id"] for c in env.list_connections()}
 
 
 def _bag(tag, pid, status="IN_TRANSIT", loc="SORT-A"):
@@ -73,25 +73,25 @@ def _bag(tag, pid, status="IN_TRANSIT", loc="SORT-A"):
             "status": status, "location": loc, "passenger_name": "X Y", "last_scan": int(time.time() * 1000)}
 
 
-def test_staff_and_viewers_get_updates_customers_only_their_own(env):
+def test_staff_get_updates_customers_only_their_own(env):
     from app.push import stream_batch
     env.put_passenger({"passenger_id": "P1", "name": "Asha Rao", "flight_id": "AI-505", "owner_sub": "u-1"})
     env.put_passenger({"passenger_id": "P2", "name": "Other Person", "flight_id": "AI-505"})
     env.put_customer({"sub": "u-1", "passenger_ids": ["P1"], "alerts_email": True})
-    for cid, tok in (("staff1", STAFF), ("cust1", CUST), ("viewer1", None), ("cust2", token(sub="u-2"))):
+    for cid, tok in (("staff1", STAFF), ("cust1", CUST), ("staff2", STAFF), ("cust2", token(sub="u-2"))):
         connect(env, cid, tok)
-    ws, sns = FakeWS(gone={"viewer1"}), FakeSNS()
+    ws, sns = FakeWS(gone={"staff2"}), FakeSNS()
     alert = {"pk": "ALERT", "sk": "1#a1", "alert_id": "a1", "type": "MISROUTE", "severity": "high", "ts": 1,
              "tag_id": "T1", "flight_id": "AI-505", "message": "m", "action": "x", "resolved": False}
     r = stream_batch([rec("MODIFY", _bag("T1", "P1")), rec("MODIFY", _bag("T2", "P2")), rec("INSERT", alert)],
                      store=env, ws=ws, sns=sns)
     to = {cid: body for cid, body in ws.sent}
     assert to["staff1"]["kind"] == "update" and to["staff1"]["alerts"][0]["type"] == "MISROUTE"
-    assert "message" not in to["staff1"]["alerts"][0]          # no free text (names) over the public channel
+    assert "message" not in to["staff1"]["alerts"][0]          # slim: the board reloads the details
     assert to["cust1"]["kind"] == "mine" and to["cust1"]["tags"] == ["T1"]
     assert "rerouted" in to["cust1"]["alerts"][0]["customer_message"]
     assert "cust2" not in to                                   # nothing of theirs changed
-    assert "viewer1" not in {c["conn_id"] for c in env.list_connections()}  # gone -> removed
+    assert "staff2" not in {c["conn_id"] for c in env.list_connections()}  # gone -> removed
     assert r["emails"] == 1 and sns.msgs[0]["MessageAttributes"]["customer"]["StringValue"] == "u-1"
 
 

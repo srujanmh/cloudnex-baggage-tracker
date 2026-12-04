@@ -2,7 +2,7 @@
 """End-to-end DOM check of the ops dashboard with a real browser (Playwright).
 
 Walks every feature a person can see or click and asserts what the page shows:
-layout, live map, view-only lock, unlock (wrong and right key), simulator start
+sign-in page first (board hidden, API locked), admin-key unlock (wrong and right key), layout, live map, simulator start
 and stop, all five anomaly injections and the alerts they produce, gate close and
 reconciliation, alert resolve, table filters, tooltips, lock, reset, phone layout,
 and no browser console errors. Exits non-zero on the first failed check.
@@ -68,6 +68,27 @@ def main():
         page.goto(url)
         page.wait_for_selector("h1", timeout=30000)
 
+        # ---------- 0. Sign-in page first ----------
+        check("sign-in page is the first screen", page.wait_for_selector("[data-testid=authpage]", timeout=15000) is not None)
+        check("no board data before sign-in", page.query_selector(".flight") is None and page.query_selector(".conveyor") is None)
+        st, _ = api("/api/dashboard")
+        check("API refuses the board without sign-in", st == 401, f"status {st}")
+        st, _ = api("/api/sim/start", "POST")
+        check("API refuses writes without key", st == 401, f"status {st}")
+        st, _ = api("/api/events", "POST")
+        check("ingest refuses without key", st == 401, f"status {st}")
+        if not page.is_visible(".unlock input"):
+            page.click(".keybox summary")
+        page.fill(".unlock input", "definitely-wrong-key")
+        page.click(".unlock button[type=submit]")
+        check("wrong key rejected", wait_for(lambda: "not accepted" in toast(), 10), toast())
+        check("still on the sign-in page after a wrong key", page.query_selector("[data-testid=authpage]") is not None)
+        page.fill(".unlock input", a.admin_key)
+        page.click(".unlock button[type=submit]")
+        check("right key opens the board", wait_for(lambda: page.query_selector(".flight") is not None, 15))
+        check("admin badge shown", wait_for(lambda: "Admin" in (page.inner_text(".lockbtn") or ""), 5))
+        check("controls enabled", len(page.query_selector_all(".inject button:disabled")) == 0)
+
         # ---------- 1. Layout ----------
         check("title", page.inner_text("h1") == "Baggage Reconciliation & Routing Ops")
         check("mode label", re.search(r"AWS|Local", page.inner_text(".mode")), page.inner_text(".mode"))
@@ -105,35 +126,12 @@ def main():
             fns = [r.query_selector("td").inner_text() for r in page.query_selector_all(".cwtable tbody tr")]
             check("CloudWatch: Lambda health rows", {"API", "Simulator", "Sweep"} <= set(fns), str(fns))
             check("CloudWatch: links to console", len(page.query_selector_all(".cwlinks a")) == 3)
-            st, body = api("/api/cloudwatch")
+            st, body = api("/api/cloudwatch", admin=True)
             check("CloudWatch: read with no permission errors", st == 200 and body.get("connected") and not body.get("problems"),
                   str(body.get("problems")))
         else:
             check("CloudWatch: local mode explains it is AWS-only", "Local demo mode" in cw.inner_text())
         check("simulation shows stopped", page.inner_text(".simstate") == "Simulation stopped")
-
-        # ---------- 2. View-only lock ----------
-        locked = page.query_selector(".lockbtn")
-        check("view-only badge", locked and "View only" in locked.inner_text())
-        disabled = page.query_selector_all("button:disabled")
-        check("all 11 controls disabled while locked (start, reset, 5 injects, 4 gates)", len(disabled) == 11, f"{len(disabled)} disabled")
-        check("no 'Mark handled' while locked", page.query_selector("text=Mark handled") is None)
-        st, _ = api("/api/sim/start", "POST")
-        check("API refuses writes without key", st == 401, f"status {st}")
-        st, _ = api("/api/events", "POST")
-        check("ingest refuses without key", st == 401, f"status {st}")
-
-        # ---------- 3. Unlock ----------
-        page.click(".lockbtn")
-        page.fill(".unlock input", "definitely-wrong-key")
-        page.click(".unlock button[type=submit]")
-        check("wrong key rejected", wait_for(lambda: "not accepted" in toast(), 10), toast())
-        check("still locked after wrong key", page.query_selector(".unlock") is not None)
-        page.fill(".unlock input", a.admin_key)
-        page.click(".unlock button[type=submit]")
-        check("right key unlocks", wait_for(lambda: "unlocked" in toast(), 10), toast())
-        check("admin badge shown", wait_for(lambda: "Admin" in (page.inner_text(".lockbtn") or ""), 5))
-        check("controls enabled", len(page.query_selector_all(".inject button:disabled")) == 0)
 
         # ---------- 4. Simulator ----------
         page.click("header button:has-text('Start simulation')")
@@ -206,12 +204,12 @@ def main():
         check("reset reopens flights", wait_for(lambda: all(f.query_selector(".pill").inner_text() != "Closed"
                                                              for f in page.query_selector_all(".flight")), 15))
         page.click(".lockbtn")
-        check("lock returns to view-only", wait_for(lambda: "View only" in page.inner_text(".lockbtn"), 5))
+        check("lock returns to the sign-in page", wait_for(lambda: page.query_selector("[data-testid=authpage]") is not None, 5))
 
         # ---------- 9b. The run shows up in CloudWatch ----------
         if live_aws:
             def cw_ready():
-                st, body = api("/api/cloudwatch")
+                st, body = api("/api/cloudwatch", admin=True)
                 return st == 200 and body.get("logs") and (body.get("app") or {}).get("events", 0) > 0 and body
             body = wait_for(cw_ready, 180, step=15)
             check("CloudWatch: engine metrics recorded", body and body["app"]["events"] > 0,
@@ -225,6 +223,13 @@ def main():
         # ---------- 10. Phone layout ----------
         phone = browser.new_page(viewport={"width": 390, "height": 844})
         phone.goto(url)
+        phone.wait_for_selector("[data-testid=authpage]")
+        overflow = phone.evaluate("document.documentElement.scrollWidth - window.innerWidth")
+        check("phone: sign-in page fits the screen", overflow <= 2, f"{overflow}px")
+        if not phone.is_visible(".unlock input"):
+            phone.click(".keybox summary")
+        phone.fill(".unlock input", a.admin_key)
+        phone.click(".unlock button[type=submit]")
         phone.wait_for_selector(".kpi")
         overflow = phone.evaluate("document.documentElement.scrollWidth - window.innerWidth")
         check("phone: no sideways scrolling", overflow <= 2, f"{overflow}px")

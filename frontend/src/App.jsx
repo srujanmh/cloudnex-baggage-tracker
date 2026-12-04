@@ -75,8 +75,13 @@ export default function App() {
     }
   }, [cognito, session?.sub]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  // The board is for staff (or the admin key). Everyone else sees the sign-in page first.
+  const boardAllowed = !!config && (!config.auth || staff || !!key)
+  const boardRef = useRef(boardAllowed)
+  boardRef.current = boardAllowed
+
   const refresh = useCallback(async () => {
-    if (busy.current) return
+    if (busy.current || !boardRef.current) return
     busy.current = true
     try {
       const token = staff ? await getToken() : null
@@ -89,15 +94,15 @@ export default function App() {
     }
   }, [staff, getToken])
 
-  // Live updates: staff connect with their token, everyone else as a viewer.
-  const live = useLive(config ? config.wsUrl : null, staff ? getToken : null, msg => { if (msg.kind === 'update') refresh() })
+  // Live updates: signed-in staff connect with their token (the admin key falls back to polling).
+  const live = useLive(config && staff ? config.wsUrl : null, getToken, msg => { if (msg.kind === 'update') refresh() })
 
   useEffect(() => {
     refresh()
     // the simulator runs on the server; the page only watches (pushes make this a slow safety net)
     const id = setInterval(refresh, live === 'live' ? 8000 : 2000)
     return () => clearInterval(id)
-  }, [refresh, live])
+  }, [refresh, live, boardAllowed])
 
   const say = msg => {
     setToast(msg)
@@ -132,11 +137,12 @@ export default function App() {
     }
   }
 
-  const lock = () => { saveKey(''); setKey(''); say('Controls locked') }
+  const lock = () => { saveKey(''); setKey(''); setData(null); say('Controls locked') }
   const signedIn = s => { setSession(s); setUnlocking(false); say(isStaff(s) ? `Signed in as staff: ${s.email}` : `Welcome, ${s.name}`) }
   const signOut = useCallback(() => {
     const s = sessionRef.current
     setSession(null)
+    setData(null)
     if (cognito) cognito.signOut(s); else clearSession()
   }, [cognito])
 
@@ -147,8 +153,48 @@ export default function App() {
     return data.bags.filter(b => b.flight_id === filter)
   }, [data, filter])
 
-  if (session && !staff && config?.cognito) {
+  if (!config) {
+    return <div className="loading">Connecting to baggage telemetry…</div>
+  }
+
+  if (session && !staff && config.cognito) {
     return <CustomerApp session={session} getToken={getToken} wsUrl={config.wsUrl} onSignOut={signOut} />
+  }
+
+  if (!boardAllowed) {
+    return (
+      <div className="app authpage" data-testid="authpage">
+        <header>
+          <div className="brand">
+            <div className="logo">◧</div>
+            <div>
+              <h1>Baggage Reconciliation &amp; Routing Ops</h1>
+              <p>Real-time RFID tracking · anomaly detection · passenger–bag matching</p>
+            </div>
+          </div>
+          <div className="controls"><span className={`mode ${config.mode}`}>{config.mode === 'aws' ? 'Live on AWS · ap-south-1' : 'Local demo mode'}</span></div>
+        </header>
+        <div className="authwrap">
+          <div className="authintro">
+            <h2>Sign in to continue</h2>
+            <p className="muted">Passengers track their own bags live. Staff run the operations board.</p>
+          </div>
+          {cognito
+            ? <SignIn cognito={cognito} onSignedIn={signedIn} />
+            : <div className="signin"><div className="signin-head"><b>Staff sign-in</b><span className="muted small">Passenger and staff accounts are available on the AWS deployment. Locally, staff use the admin key below.</span></div></div>}
+          <details className="keybox" open={!cognito}>
+            <summary>Operations admin key (automation and fallback)</summary>
+            <form className="unlock" onSubmit={unlock}>
+              <span>Admin key (AWS Secrets Manager → <code>cloudnex-baggage/admin-key</code>):</span>
+              <input type="password" autoComplete="off" value={draft} onChange={e => setDraft(e.target.value)} placeholder="paste the admin key" />
+              <button type="submit" className="primary">Unlock controls</button>
+            </form>
+          </details>
+          {toast && <div className="toast authtoast">{toast}</div>}
+        </div>
+        <footer>Team Void · GM University · CloudNex 2K26 — sign-in by Amazon Cognito · data on AWS Lambda + DynamoDB</footer>
+      </div>
+    )
   }
 
   if (!data) {
@@ -185,7 +231,7 @@ export default function App() {
             <button className="signout" onClick={signOut}>Sign out</button>
           </>}
           {authNeeded && !staff && (key
-            ? <button className="lockbtn" onClick={lock} title="Forget the admin key on this browser">🔓 Admin</button>
+            ? <button className="lockbtn" onClick={lock} title="Forget the admin key and return to the sign-in page">🔓 Admin · Lock</button>
             : <button className="lockbtn" onClick={() => setUnlocking(v => !v)}>{cognito ? '🔒 View only · Sign in' : '🔒 View only · Unlock'}</button>)}
         </div>
       </header>
@@ -280,7 +326,7 @@ export default function App() {
         })}
       </section>
 
-      <CloudWatchPanel />
+      <CloudWatchPanel load={async path => call(path, 'GET', loadKey(), staff ? await getToken() : null)} />
 
       <div className="panel">
         <div className="table-head">

@@ -211,7 +211,7 @@ async def film(url, admin_key, out, staff=None, passenger=None):
         await api("/api/sim/stop")
         await api("/api/sim/reset")
         await page.goto(url)
-        await page.wait_for_selector(".flight", timeout=30000)
+        await page.wait_for_selector("[data-testid=authpage]", timeout=30000)
         await page.evaluate(DEMO_JS)
 
         cdp = await ctx.new_cdp_session(page)
@@ -247,17 +247,16 @@ async def film(url, admin_key, out, staff=None, passenger=None):
         await page.evaluate("window.demo.card(null)")
         await f.wait(0.6)
 
-        # ---------- Dashboard, locked ----------
-        await f.caption("The live ops dashboard, served by AWS Lambda",
-                        "Anyone with the link can watch · controls stay locked")
-        await f.ring(".mode")
-        await f.wait(3.2)
-        await f.ring(".lockbtn")
-        await f.wait(2.4)
+        # ---------- Sign-in page first ----------
+        await f.caption("Everyone starts at the sign-in page", "No board and no passenger data until you sign in")
+        await f.ring(".roles")
+        await f.wait(3.4)
+        await f.caption("Passenger or Staff (Amazon Cognito)", "A passenger account is refused on the Staff side, and the other way round")
+        await f.wait(3.0)
         await f.ring(None)
 
         async def sign_in(email, password, role):
-            await f.click(page.locator(".lockbtn"))
+            await page.wait_for_selector("[data-testid=authpage]", timeout=30000)
             await f.click(page.locator(f"[data-testid=role-{role}]"), 0.4)
             em = page.locator("[data-testid=signin] input[type=email]")
             await f.click(em, 0.2)
@@ -270,7 +269,7 @@ async def film(url, admin_key, out, staff=None, passenger=None):
 
         if staff:
             # ---------- Staff sign-in (Cognito) ----------
-            await f.caption("Sign in as Passenger or Staff (Amazon Cognito)", "A passenger account is refused on the Staff side, and the other way round")
+            await f.caption("A staff member signs in", "Their account is in the Cognito staff group")
             await sign_in(*staff, "staff")
             await page.wait_for_selector(".who", timeout=20000)
             await f.wait(0.8)
@@ -288,7 +287,8 @@ async def film(url, admin_key, out, staff=None, passenger=None):
         else:
             # ---------- Unlock with the admin key ----------
             await f.caption("Staff unlock the controls with the admin key", "Kept in AWS Secrets Manager — never in the code")
-            await f.click(page.locator(".lockbtn"))
+            if not await page.locator(".unlock input").is_visible():
+                await f.click(page.locator(".keybox summary"))
             inp = page.locator(".unlock input[type=password]")
             await f.click(inp, 0.2)
             await inp.type(admin_key[:18], delay=28)
@@ -434,9 +434,9 @@ async def film(url, admin_key, out, staff=None, passenger=None):
         if staff and passenger:
             # ---------- Passenger view ----------
             await f.scroll_top()
-            await f.caption("Now the passenger's side", "Staff sign out · a passenger signs in on their phone or laptop")
+            await f.caption("Now the passenger's side", "Staff sign out (back to the sign-in page) · a passenger signs in")
             await f.click(page.locator(".signout"), 0.5)
-            await page.wait_for_selector(".flight", timeout=20000)
+            await page.wait_for_selector("[data-testid=authpage]", timeout=20000)
             await sign_in(*passenger, "passenger")
             await page.wait_for_selector("[data-testid=my-bags]", timeout=20000)
             await f.caption("My bags: only this passenger's bags", "Signed in with Amazon Cognito · ● Live = WebSocket connected")

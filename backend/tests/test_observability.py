@@ -72,7 +72,9 @@ def test_dashboard_reads_metrics_alarms_and_logs_from_cloudwatch(monkeypatch):
                                                             "type": "MISROUTE", "severity": "high", "tag": "T9", "flight": "AI-505"})},
             {"timestamp": now - 1000, "message": json.dumps({"level": "ERROR", "msg": "SNS publish failed", "fn": "sim"})}])
 
-        body = TestClient(app).get("/api/cloudwatch").json()
+        monkeypatch.setenv("ADMIN_KEY", "k")
+        assert TestClient(app).get("/api/cloudwatch").status_code == 401
+        body = TestClient(app).get("/api/cloudwatch", headers={"X-Admin-Key": "k"}).json()
         assert body["connected"] is True
         assert body["app"]["events"] == 120 and body["app"]["alerts"] == 4
         assert body["alarms"] == [{"name": "Api 5xx", "state": body["alarms"][0]["state"], "since": body["alarms"][0]["since"]}]

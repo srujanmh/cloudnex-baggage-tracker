@@ -64,7 +64,7 @@ def main():
             return [x for x in (resp or {}).get("alerts", []) if x["type"] == kind]
         end = time.time() + timeout
         while time.time() < end:
-            hits = [x for x in req("/api/alerts?limit=200")[1] if x["type"] == kind and x.get("tag_id") == tag]
+            hits = [x for x in req("/api/alerts?limit=200", headers=ADMIN)[1] if x["type"] == kind and x.get("tag_id") == tag]
             if hits:
                 return hits
             time.sleep(0.7)
@@ -73,7 +73,7 @@ def main():
     def bag_status(tag, want, timeout=15):
         end = time.time() + (timeout if stream else 0)
         while True:
-            st = req(f"/api/bags/{tag}")[1].get("status")
+            st = req(f"/api/bags/{tag}", headers=ADMIN)[1].get("status")
             if st == want or time.time() >= end:
                 return st
             time.sleep(0.7)
@@ -95,14 +95,17 @@ def main():
           h.get("cache-control"))
     c, b = req("/api/sim/reset", "POST", headers=ADMIN)
     check("reset day (admin)", c == 200 and b.get("ok"), b)
-    c, b = req("/api/dashboard")
+    check("board refused without sign-in", req("/api/dashboard")[0] == 401)
+    check("CloudWatch figures refused without sign-in", req("/api/cloudwatch")[0] == 401)
+    check("alerts and bag lookups refused without sign-in", req("/api/alerts")[0] == 401 and req("/api/bags/X1")[0] == 401)
+    c, b = req("/api/dashboard", headers=ADMIN)
     keys = {"now", "mode", "sim", "auth", "summary", "flights", "bags", "alerts"}
     check("GET /api/dashboard has every section", c == 200 and keys <= set(b), sorted(keys - set(b)) if c == 200 else c)
     flights = b["flights"]
     check("4 flights seeded", len(flights) == 4, [f["flight_id"] for f in flights])
     fid, chute = flights[0]["flight_id"], flights[0]["chute"]
     wrong_chute = next(f["chute"] for f in flights if f["chute"] != chute)
-    c, b = req("/api/cloudwatch")
+    c, b = req("/api/cloudwatch", headers=ADMIN)
     check("GET /api/cloudwatch connected, no permission problems", c == 200 and (a.expect_mode != "aws" or b.get("connected")) and not b.get("problems"),
           b.get("problems") if isinstance(b, dict) else b)
     c, b = req("/api/config")
@@ -111,11 +114,9 @@ def main():
     check("GET /api/me with a forged token -> 401", req("/api/me", headers={"Authorization": "Bearer eyJhbGciOiJub25lIn0.e30."})[0] == 401)
     check("POST /api/me/trip without sign-in -> 401", req("/api/me/trip", "POST", {"flight_id": fid})[0] == 401)
     check("staff route with a forged token -> 401", req("/api/sim/step", "POST", headers={"Authorization": "Bearer x.y.z"})[0] == 401)
-    pub = req("/api/dashboard")[1]["bags"]
-    check("public board hides surnames", all((x.get("passenger_name") or ".").endswith(".") for x in pub), [x.get("passenger_name") for x in pub[:3]])
-    check("GET /api/bags/{unknown} -> 404", req("/api/bags/NOPE123")[0] == 404)
-    check("GET /api/alerts?limit=0 -> 422", req("/api/alerts?limit=0")[0] == 422)
-    check("GET /api/alerts?limit=201 -> 422", req("/api/alerts?limit=201")[0] == 422)
+    check("GET /api/bags/{unknown} -> 404", req("/api/bags/NOPE123", headers=ADMIN)[0] == 404)
+    check("GET /api/alerts?limit=0 -> 422", req("/api/alerts?limit=0", headers=ADMIN)[0] == 422)
+    check("GET /api/alerts?limit=201 -> 422", req("/api/alerts?limit=201", headers=ADMIN)[0] == 422)
     check("unknown route -> 404", req("/api/does-not-exist")[0] == 404)
 
     # ---------- Auth on every write ----------
@@ -154,7 +155,7 @@ def main():
     c, b = req("/api/events", "POST", good, INGEST)
     if stream:
         time.sleep(4)
-    mine = [x for x in req("/api/alerts?limit=200")[1] if x.get("tag_id") == "AUDIT01"]
+    mine = [x for x in req("/api/alerts?limit=200", headers=ADMIN)[1] if x.get("tag_id") == "AUDIT01"]
     check("replayed check-in raises nothing", c == 200 and not b.get("alerts") and not mine, mine)
     c, b = req("/api/events", "POST", {**good, "passenger_id": "OTHER9"}, INGEST)
     check("same tag for another passenger -> DUPLICATE_TAG", got(b, "DUPLICATE_TAG", "AUDIT01"), b)
@@ -162,7 +163,7 @@ def main():
                                        {"type": "SCAN", "tag_id": "AUDIT01", "reader_id": wrong_chute}], INGEST)
     check("wrong chute -> MISROUTE with a reroute", got(b, "MISROUTE", "AUDIT01"), b.get("alerts"))
     bag_status("AUDIT01", "MISROUTED")
-    c, b = req("/api/bags/AUDIT01")
+    c, b = req("/api/bags/AUDIT01", headers=ADMIN)
     check("bag shows MISROUTED with the reroute path", c == 200 and b.get("status") == "MISROUTED"
           and b.get("route", [])[-2:] == [chute, f"LOAD-{fid}"], b.get("route"))
     c, b = req("/api/events", "POST", [{"type": "SCAN", "tag_id": "AUDIT01", "reader_id": "SORT-A"},
@@ -190,19 +191,19 @@ def main():
         {"type": "SCAN", "tag_id": "AUDIT04", "reader_id": chute},
         {"type": "SCAN", "tag_id": "AUDIT04", "reader_id": f"LOAD-{fid}"}], INGEST)
     st = bag_status("AUDIT04", "LOADED")
-    clean = not [x for x in req("/api/alerts?limit=200")[1] if x.get("tag_id") == "AUDIT04"]
+    clean = not [x for x in req("/api/alerts?limit=200", headers=ADMIN)[1] if x.get("tag_id") == "AUDIT04"]
     check("clean journey raises no alerts and ends LOADED", c == 200 and not b.get("alerts") and clean and st == "LOADED", st)
 
     # ---------- Gate close and reconciliation ----------
     c, b = req(f"/api/flights/{fid}/close", "POST", headers=ADMIN)
     check("gate close (admin)", c == 200 and b.get("ok") is not False, b)
-    until(lambda: next((f for f in req("/api/dashboard")[1]["flights"] if f["flight_id"] == fid), {}).get("status") == "CLOSED")
-    until(lambda: {"UNACCOMPANIED_BAG", "MISSED_FLIGHT"} <= {x["type"] for x in req("/api/dashboard")[1]["alerts"]})
-    c, d = req("/api/dashboard")
+    until(lambda: next((f for f in req("/api/dashboard", headers=ADMIN)[1]["flights"] if f["flight_id"] == fid), {}).get("status") == "CLOSED")
+    until(lambda: {"UNACCOMPANIED_BAG", "MISSED_FLIGHT"} <= {x["type"] for x in req("/api/dashboard", headers=ADMIN)[1]["alerts"]})
+    c, d = req("/api/dashboard", headers=ADMIN)
     types = {x["type"] for x in d["alerts"]}
     check("no-board passenger's loaded bag -> UNACCOMPANIED_BAG", "UNACCOMPANIED_BAG" in types, sorted(types))
     check("bag on the wrong aircraft is held, not offloaded", bag_status("AUDIT01", "HELD") == "HELD",
-          req("/api/bags/AUDIT01")[1].get("status"))
+          req("/api/bags/AUDIT01", headers=ADMIN)[1].get("status"))
     check("boarded passenger's unloaded bag -> MISSED_FLIGHT", "MISSED_FLIGHT" in types, sorted(types))
     c, b = req(f"/api/flights/{fid}/close", "POST", headers=ADMIN)
     check("closing twice refused politely", c == 200 and b.get("ok") is False, b)
@@ -216,7 +217,7 @@ def main():
     alert_id = d["alerts"][0]["alert_id"]
     check("resolve an alert", req(f"/api/alerts/{alert_id}/resolve", "POST", headers=ADMIN)[0] == 200)
     check("resolve unknown alert -> 404", req("/api/alerts/nope/resolve", "POST", headers=ADMIN)[0] == 404)
-    c, b = req("/api/alerts?limit=5")
+    c, b = req("/api/alerts?limit=5", headers=ADMIN)
     check("GET /api/alerts?limit=5", c == 200 and len(b) <= 5, len(b) if isinstance(b, list) else b)
 
     # ---------- Simulator ----------
@@ -231,9 +232,9 @@ def main():
     check("inject with a malformed flight id -> 422", req("/api/sim/inject/misroute?flight_id=bad%20id", "POST", headers=ADMIN)[0] == 422)
     check("unknown inject kind -> 422", req("/api/sim/inject/explode", "POST", headers=ADMIN)[0] == 422)
     c, b = req("/api/sim/start", "POST", headers=ADMIN)
-    check("simulator start", c == 200 and req("/api/dashboard")[1]["sim"]["running"], b)
+    check("simulator start", c == 200 and req("/api/dashboard", headers=ADMIN)[1]["sim"]["running"], b)
     c, b = req("/api/sim/stop", "POST", headers=ADMIN)
-    check("simulator stop", c == 200 and not req("/api/dashboard")[1]["sim"]["running"], b)
+    check("simulator stop", c == 200 and not req("/api/dashboard", headers=ADMIN)[1]["sim"]["running"], b)
 
     # ---------- CORS ----------
     r = urllib.request.Request(base + "/api/events", method="OPTIONS", headers={

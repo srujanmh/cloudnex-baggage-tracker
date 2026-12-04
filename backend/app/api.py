@@ -11,7 +11,7 @@ import os
 import time
 from typing import Annotated, List, Literal, Optional, Union
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -119,7 +119,7 @@ def _invalidate():
     _cache["at"] = 0.0
 
 
-@app.get("/api/cloudwatch")
+@app.get("/api/cloudwatch", dependencies=[Depends(auth.require_admin)])
 def cloudwatch(request: Request):
     """Live figures read straight from CloudWatch: key metrics for the last hour,
     alarm states and the latest important log lines (cached 30 s)."""
@@ -174,22 +174,13 @@ def _build_dashboard():
     }
 
 
-def _mask(name):
-    """'Aarav Shah' -> 'Aarav S.' for the public board; staff see full names."""
-    parts = (name or "").split()
-    return f"{parts[0]} {parts[-1][0]}." if len(parts) > 1 else (parts[0] if parts else "")
-
-
-@app.get("/api/dashboard")
-def dashboard(x_admin_key: Optional[str] = Header(default=None), authorization: Optional[str] = Header(default=None)):
-    """Everything the ops dashboard needs in one call (cached for 1 second).
-    Passenger names are shortened unless the caller is staff."""
+@app.get("/api/dashboard", dependencies=[Depends(auth.require_admin)])
+def dashboard():
+    """The operations board in one call (cached for 1 second). Staff only:
+    passengers use /api/me and see only their own bags."""
     if _cache["body"] is None or time.time() - _cache["at"] > 1.0:
         _cache["body"], _cache["at"] = _build_dashboard(), time.time()
-    body = {**_cache["body"], "now": now_ms()}
-    if auth.enabled() and not auth.is_admin(x_admin_key, authorization):
-        body["bags"] = [{**b, "passenger_name": _mask(b.get("passenger_name"))} for b in body["bags"]]
-    return body
+    return {**_cache["body"], "now": now_ms()}
 
 
 # ---------------------------------------------------------------- sign-in, customers
@@ -199,7 +190,7 @@ def client_config():
     """What the browser needs to sign in and to connect for live updates."""
     return {"cognito": {"region": C.COGNITO_REGION, "userPoolId": C.COGNITO_POOL_ID,
                         "clientId": C.COGNITO_CLIENT_ID} if identity.enabled() else None,
-            "wsUrl": C.WS_URL or None}
+            "wsUrl": C.WS_URL or None, "auth": auth.enabled(), "mode": C.MODE}
 
 
 SignedIn = Annotated[identity.User, Depends(identity.require_user)]
@@ -279,7 +270,7 @@ def email_alerts(body: AlertsIn, user: SignedIn):
     return customers.set_email_alerts(user, body.enabled)
 
 
-@app.get("/api/bags/{tag_id}")
+@app.get("/api/bags/{tag_id}", dependencies=[Depends(auth.require_admin)])
 def bag(tag_id: str):
     if not C.ID_RE.match(tag_id):
         raise HTTPException(422, "invalid tag id")
@@ -289,7 +280,7 @@ def bag(tag_id: str):
     return b
 
 
-@app.get("/api/alerts")
+@app.get("/api/alerts", dependencies=[Depends(auth.require_admin)])
 def alerts(limit: int = Query(50, ge=1, le=200)):
     return get_store().list_alerts(limit)
 

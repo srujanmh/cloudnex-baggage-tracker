@@ -6,7 +6,7 @@
 
 | What | Link |
 |---|---|
-| **Live dashboard** (view-only; staff and passengers sign in) | https://vvn6akr49d.execute-api.ap-south-1.amazonaws.com |
+| **Live dashboard** (opens on the sign-in page: 🧳 Passenger or 🛂 Staff) | https://vvn6akr49d.execute-api.ap-south-1.amazonaws.com |
 | CloudWatch ops dashboard (AWS sign-in) | https://ap-south-1.console.aws.amazon.com/cloudwatch/home?region=ap-south-1#dashboards/dashboard/cloudnex-baggage-ops |
 | CloudWatch alarms (AWS sign-in) | https://ap-south-1.console.aws.amazon.com/cloudwatch/home?region=ap-south-1#alarmsV2:?search=cloudnex-baggage |
 | Live CloudWatch figures as JSON | https://vvn6akr49d.execute-api.ap-south-1.amazonaws.com/api/cloudwatch |
@@ -122,7 +122,7 @@ The deployed stack runs **API Gateway → FastAPI on Lambda → DynamoDB**, with
 
 | Who | How they get in | What they see |
 |---|---|---|
-| **Anyone** | just open the link | the ops board, view-only, passenger surnames shortened (*Aarav S.*) |
+| **Anyone** | just open the link | the **sign-in page** only. No board, no passenger data, and the API refuses the board, CloudWatch figures, alerts and bag lookups without a staff sign-in |
 | **Passenger** | **🔒 Sign in → 🧳 Passenger → New passenger? Create account** (name, email, password, 6-digit email code); they join the Cognito **passengers** group automatically | **My bags**: each of their bags on a live tracker (checked in → sorting → gate belt → aircraft), plain-language updates, and optional email alerts. Only their own bags. |
 | **Staff** | **🔒 Sign in → 🛂 Staff → New staff? Create staff account** with the **staff access code** (Secrets Manager → `cloudnex-baggage/staff-signup-code`); they join the **staff** group directly. Or invite them with the **add-staff** workflow | the full board with every control and full names |
 | **Automation / CI** | admin key / ingest key headers | as before |
@@ -130,15 +130,14 @@ The deployed stack runs **API Gateway → FastAPI on Lambda → DynamoDB**, with
 - **Choose your side.** The sign-in panel has **Passenger** and **Staff** buttons. A passenger account is refused on the Staff side and a staff account on the Passenger side. Real permissions are still enforced by the API on every request.
 - **Sign-in** is **Amazon Cognito** (email + password, verified email, 8+ characters with a number). The browser sends the Cognito ID token; the API checks its signature (the pool's JWKS), issuer, audience, expiry and type. The `staff` group gives admin rights; a passenger's token cannot use staff routes.
 - **Passengers get bags** by **booking a demo trip** (a bag is checked in for them on a real simulated flight and moves like any other) or by **claiming** a bag they already have with its tag + their surname.
-- **Real-time:** every change to a bag and every new alert flows **DynamoDB stream → push Lambda → API Gateway WebSocket** to open browsers within about a second. Staff and viewers get board updates; each passenger only gets their own bags. Connecting with an invalid token is refused. The page still polls slowly as a safety net.
+- **Real-time:** every change to a bag and every new alert flows **DynamoDB stream → push Lambda → API Gateway WebSocket** to open browsers within about a second. Staff get board updates; each passenger only gets their own bags. Connecting without a valid token is refused. The page still polls slowly as a safety net.
 - **Email alerts (Amazon SNS):** a passenger switches them on in *My bags*; AWS sends a one-time *Confirm subscription* email. After that they get an email when their bag is misrouted, delayed, on the wrong aircraft, offloaded, misses the flight, and when it is on board. One SNS topic with a per-passenger **filter policy**, so nobody receives anyone else's messages.
 - **SMS** is not switched on: a new AWS account's SNS SMS is in a sandbox, and India also needs DLT sender registration.
 - Accounts and open connections survive **Reset day**.
 
 ## Using the dashboard
 
-- Anyone with the link sees the dashboard **view-only**.
-- Staff click **🔒 View only · Sign in**. The admin key still works in the same panel (AWS Secrets Manager → `cloudnex-baggage/admin-key` → *Retrieve secret value*); the browser remembers it until you lock again.
+- The link opens on the **sign-in page**. Staff choose **🛂 Staff** and sign in. The admin key still works in the same panel (AWS Secrets Manager → `cloudnex-baggage/admin-key` → *Retrieve secret value*); the browser remembers it until you lock again.
 - **Start simulation** runs the airport on the server (check-ins, conveyor scans, boarding, gate closes). It stops by itself after 45 minutes, so nothing runs up a bill overnight. **Stop** and **Reset day** do what they say.
 - The **Inject** buttons trigger each anomaly on demand: misroute, jam, no-show, unknown tag, clear jams. **Close gate** on a flight card runs reconciliation.
 - **Mark handled** on an alert resolves it.
@@ -186,20 +185,21 @@ Where to see it:
 
 ## API
 
-Board reads are public. Passenger routes need a Cognito ID token (`Authorization: Bearer …`). Writes need a key in a header or a staff token:
+Only `/api/health`, `/api/layout` and `/api/config` are public. Board reads need a staff sign-in or the admin key; passenger routes need a Cognito ID token (`Authorization: Bearer …`). Writes need a key in a header or a staff token:
 - **Ingest key** `X-Api-Key`, from Secrets Manager `cloudnex-baggage/ingest-key`, for edge devices.
 - **Admin key** `X-Admin-Key`, from `cloudnex-baggage/admin-key`, for staff actions. It also works for ingest.
 
 | Method | Path | Key | Purpose |
 |---|---|---|---|
-| GET | `/api/health` · `/api/layout` · `/api/dashboard` | — | Status, airport layout, and summary/flights/bags/alerts in one call |
-| GET | `/api/cloudwatch` | — | Live CloudWatch metrics, alarm states and important log lines |
-| GET | `/api/bags/{tag}` · `/api/alerts?limit=` | — | One bag with its route; recent alerts |
+| GET | `/api/health` · `/api/layout` | — | Status, airport layout |
+| GET | `/api/dashboard` | admin or staff | Summary, flights, bags and alerts in one call |
+| GET | `/api/cloudwatch` | admin or staff | Live CloudWatch metrics, alarm states and important log lines |
+| GET | `/api/bags/{tag}` · `/api/alerts?limit=` | admin or staff | One bag with its route; recent alerts |
 | GET | `/api/config` | — | Cognito pool/client IDs and the WebSocket URL for the browser |
 | POST | `/api/staff/verify-code` · `/api/staff/join` | — · signed in | Check the staff access code · join the staff group with it |
 | GET | `/api/me` | passenger | The signed-in passenger's bags, updates, bookable flights, email-alert status |
 | POST | `/api/me/trip` · `/api/me/claim` · `/api/me/alerts` | passenger | Book a demo trip · claim a bag (tag + surname) · email alerts on/off |
-| WS | `wss://…/live?token=<ID token>` | optional | Real-time updates (no token = public viewer) |
+| WS | `wss://…/live?token=<ID token>` | signed in | Real-time updates (refused without a valid token) |
 | POST | `/api/events` | ingest | `BAG_CHECKED`, `SCAN`, `BOARDED`, `FLIGHT_CLOSE` (one event or a list of up to 500) |
 | POST | `/api/alerts/{id}/resolve` | admin or staff | Mark an alert handled |
 | POST | `/api/flights/{id}/close` | admin | Close the gate and run reconciliation |

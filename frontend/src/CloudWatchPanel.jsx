@@ -12,7 +12,7 @@ function clock(ts) {
 }
 
 /** Live figures read straight from AWS CloudWatch by the API (refreshed every 30 s). */
-export default function CloudWatchPanel() {
+export default function CloudWatchPanel({ load: loadFn }) {
   const [cw, setCw] = useState(null)
   const [err, setErr] = useState(null)
 
@@ -20,9 +20,13 @@ export default function CloudWatchPanel() {
     let alive = true
     const load = async () => {
       try {
-        const r = await fetch(`${API}/api/cloudwatch`)
-        if (!r.ok) throw new Error(`${r.status}`)
-        const body = await r.json()
+        let body
+        if (loadFn) body = await loadFn('/api/cloudwatch')
+        else {
+          const r = await fetch(`${API}/api/cloudwatch`)
+          if (!r.ok) throw new Error(`${r.status}`)
+          body = await r.json()
+        }
         if (alive) { setCw(body); setErr(null) }
       } catch (e) {
         if (alive) setErr(e.message)

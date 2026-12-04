@@ -19,9 +19,13 @@ def client(monkeypatch):
     monkeypatch.setattr(S, "_store", None)
 
 
-def test_reads_are_public(client):
+def test_board_data_needs_staff(client):
     assert client.get("/api/health").json()["auth"] is True
-    assert client.get("/api/dashboard").status_code == 200
+    assert client.get("/api/config").json()["auth"] is True
+    for path in ("/api/dashboard", "/api/cloudwatch", "/api/alerts", "/api/bags/0098000001"):
+        assert client.get(path).status_code == 401, path
+        assert client.get(path, headers=INGEST).status_code == 401, path   # a scanner key is not enough
+    assert client.get("/api/dashboard", headers=ADMIN).status_code == 200
 
 
 @pytest.mark.parametrize("path", ["/api/sim/reset", "/api/sim/start", "/api/sim/stop", "/api/sim/step",
@@ -60,13 +64,13 @@ def test_batch_limits(client):
 
 
 def test_full_flow_through_the_api(client):
-    fid = client.get("/api/dashboard").json()["flights"][0]["flight_id"]
+    fid = client.get("/api/dashboard", headers=ADMIN).json()["flights"][0]["flight_id"]
     evs = [{"type": "BAG_CHECKED", "tag_id": "TT1", "passenger_id": "PX1", "flight_id": fid, "reader_id": "CHK-2"},
            {"type": "SCAN", "tag_id": "TT1", "reader_id": "SORT-A"},
            {"type": "SCAN", "tag_id": "TT1", "reader_id": "MU-05", "ts": now_ms() + 10}]
     r = client.post("/api/events", json=evs, headers=INGEST).json()
     assert r["accepted"] == 3 and [a["type"] for a in r["alerts"]] == ["MISROUTE"]
-    d = client.get("/api/dashboard").json()
+    d = client.get("/api/dashboard", headers=ADMIN).json()
     assert d["summary"]["MISROUTED"] == 1
     aid = d["alerts"][0]["alert_id"]
     assert client.post(f"/api/alerts/{aid}/resolve", headers=ADMIN).status_code == 200
@@ -75,7 +79,7 @@ def test_full_flow_through_the_api(client):
 
 def test_simulator_start_stop_and_auto_stop(client, monkeypatch):
     assert client.post("/api/sim/start", headers=ADMIN).json()["running"] is True
-    assert client.get("/api/dashboard").json()["sim"]["running"] is True
+    assert client.get("/api/dashboard", headers=ADMIN).json()["sim"]["running"] is True
     assert client.post("/api/sim/stop", headers=ADMIN).json()["running"] is False
     simulator.start()
     st = simulator.state()
