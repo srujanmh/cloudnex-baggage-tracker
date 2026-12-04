@@ -218,6 +218,12 @@ def main():
                 k in ln["msg"] for ln in body["logs"] for k in ("MISROUTE", "UNKNOWN", "DELAYED", "WRONG", "UNACCOMPANIED", "MISSED")),
                   str(body and [ln["msg"] for ln in body["logs"][:3]]))
             page.reload()
+            page.wait_for_selector("[data-testid=authpage]", timeout=15000)   # locked above: sign in again
+            if not page.is_visible(".unlock input"):
+                page.click(".keybox summary")
+            page.fill(".unlock input", a.admin_key)
+            page.click(".unlock button[type=submit]")
+            page.wait_for_selector("[data-testid=cloudwatch]", timeout=15000)
             check("CloudWatch: log lines shown on the dashboard", wait_for(lambda: len(page.query_selector_all(".cw .logline")) > 0, 30))
 
         # ---------- 10. Phone layout ----------
