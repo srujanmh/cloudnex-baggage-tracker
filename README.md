@@ -2,6 +2,10 @@
 
 **Team Void · GM University**
 
+**Live on AWS (ap-south-1):** https://vvn6akr49d.execute-api.ap-south-1.amazonaws.com
+
+GitHub Actions deploys every push to `main`. It signs in to AWS through an OIDC role, so no access keys are stored.
+
 RFID scan events from airport conveyors are streamed to AWS, where a rules engine tracks every bag against its planned route and its passenger's boarding status. Staff get alerts within seconds when a bag is misrouted, stuck, on the wrong aircraft, or belongs to a passenger who never boarded.
 
 ![Ops dashboard](docs/dashboard.png)
