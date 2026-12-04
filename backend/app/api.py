@@ -1,24 +1,41 @@
-"""FastAPI service: ingestion endpoint for the edge, read API for the dashboard,
-and simulator controls. Runs locally with uvicorn or on Lambda through Mangum."""
+"""FastAPI service.
+
+Public (read-only): /api/health, /api/layout, /api/dashboard, /api/bags/{tag}, /api/alerts, and the dashboard at /.
+Ingest key or admin key: POST /api/events (what airport edge gateways call).
+Admin key: simulator controls, gate close, alert resolve, reset.
+Runs locally with uvicorn or on Lambda through Mangum.
+"""
 import asyncio
 import os
-from typing import List, Optional, Union
+import time
+from typing import List, Literal, Optional, Union
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from . import auth
 from . import config as C
-from . import engine, simulator
+from . import simulator
 from .store import get_store
 from .transport import now_ms, publish_events
 
-app = FastAPI(title="CloudNex Baggage Tracker", version="1.0.0")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app = FastAPI(title="CloudNex Baggage Tracker", version="2.0.0")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET", "POST", "OPTIONS"],
+                   allow_headers=["content-type", "x-admin-key", "x-api-key"])
+
+STATUSES = ["IN_TRANSIT", "DELAYED", "MISROUTED", "LOADED", "RECONCILED", "OFFLOADED", "LEFT_BEHIND", "HELD"]
+REQUIRED = {
+    "BAG_CHECKED": ("tag_id", "passenger_id", "flight_id", "reader_id"),
+    "SCAN": ("tag_id", "reader_id"),
+    "BOARDED": ("passenger_id", "flight_id"),
+    "FLIGHT_CLOSE": ("flight_id",),
+}
+
 
 @app.middleware("http")
 async def no_cache_html(request, call_next):
-    """The dashboard's index.html must never be cached, so a refresh always loads the latest build
+    """index.html must never be cached so a refresh always loads the latest build
     (its JS/CSS files have hashed names and can be cached)."""
     response = await call_next(request)
     if response.headers.get("content-type", "").startswith("text/html"):
@@ -26,35 +43,75 @@ async def no_cache_html(request, call_next):
     return response
 
 
-STATUSES = ["IN_TRANSIT", "DELAYED", "MISROUTED", "LOADED", "RECONCILED", "OFFLOADED", "LEFT_BEHIND", "HELD"]
-
-
 class Event(BaseModel):
-    type: str
+    """One edge event. Unknown fields are rejected; required fields depend on type."""
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["BAG_CHECKED", "SCAN", "BOARDED", "FLIGHT_CLOSE"]
     ts: Optional[int] = None
-    tag_id: Optional[str] = None
-    reader_id: Optional[str] = None
-    passenger_id: Optional[str] = None
-    passenger_name: Optional[str] = None
-    flight_id: Optional[str] = None
+    tag_id: Optional[str] = Field(default=None, max_length=32)
+    reader_id: Optional[str] = Field(default=None, max_length=40)
+    passenger_id: Optional[str] = Field(default=None, max_length=32)
+    passenger_name: Optional[str] = Field(default=None, max_length=80)
+    flight_id: Optional[str] = Field(default=None, max_length=32)
+
+    @field_validator("tag_id", "passenger_id", "flight_id")
+    @classmethod
+    def _ids(cls, v):
+        if v is not None and not C.ID_RE.match(v):
+            raise ValueError("must be 1-32 letters, digits or dashes")
+        return v
+
+    @field_validator("reader_id")
+    @classmethod
+    def _reader(cls, v):
+        if v is not None and not C.is_known_reader(v):
+            raise ValueError("unknown reader (expected CHK-1..3, SORT-A, MU-01..06 or LOAD-<flight>)")
+        return v
+
+    @model_validator(mode="after")
+    def _shape(self):
+        missing = [f for f in REQUIRED[self.type] if getattr(self, f) is None]
+        if missing:
+            raise ValueError(f"{self.type} requires {', '.join(missing)}")
+        if self.type == "BAG_CHECKED" and self.reader_id not in C.CHECKIN_READERS:
+            raise ValueError("BAG_CHECKED must come from a check-in reader (CHK-1..3)")
+        now = now_ms()
+        if self.ts is not None and not (now - C.MAX_PAST_AGE_MS <= self.ts <= now + C.MAX_FUTURE_SKEW_MS):
+            raise ValueError("ts must be epoch milliseconds within the last 24 hours (and at most 5 minutes ahead)")
+        return self
+
+
+# ---- a 1-second cache so many viewers do not multiply database reads ----
+_cache = {"at": 0.0, "body": None}
+
+
+def _invalidate():
+    _cache["at"] = 0.0
 
 
 @app.on_event("startup")
 async def _startup():
     if C.MODE == "local":
-        simulator.reset()
+        simulator.reset(running=True)
 
-        async def sweeper():
+        async def runner():  # local stand-in for the scheduled simulator Lambda
             while True:
-                await asyncio.sleep(3)
-                engine.sweep(get_store(), now_ms())
+                await asyncio.sleep(C.SIM_STEP_SECONDS)
+                try:
+                    if simulator.status()["running"]:
+                        simulator.step()
+                    else:
+                        from . import engine
+                        engine.sweep(get_store(), now_ms())
+                except Exception as exc:
+                    print(f"local simulator step failed: {exc}")
 
-        asyncio.create_task(sweeper())
+        asyncio.create_task(runner())
 
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "mode": C.MODE}
+    return {"ok": True, "mode": C.MODE, "auth": auth.enabled(), "stream": bool(C.STREAM_NAME)}
 
 
 @app.get("/api/layout")
@@ -75,9 +132,7 @@ def _flight_view(flights, bags, pax):
     return out
 
 
-@app.get("/api/dashboard")
-def dashboard():
-    """Everything the ops dashboard needs in one call."""
+def _build_dashboard():
     store = get_store()
     bags, flights, pax = store.list_bags(), store.list_flights(), store.list_passengers()
     alerts = store.list_alerts(40)
@@ -85,22 +140,34 @@ def dashboard():
     for b in bags:
         counts[b["status"]] = counts.get(b["status"], 0) + 1
     boarded = {p["passenger_id"] for p in pax if p.get("boarded")}
-    for b in bags:
-        b["passenger_boarded"] = b["passenger_id"] in boarded
-    bags.sort(key=lambda b: b["last_scan"], reverse=True)
+    view = []
+    for b in sorted(bags, key=lambda b: b["last_scan"], reverse=True)[:150]:
+        view.append({k: b.get(k) for k in ("tag_id", "passenger_name", "flight_id", "location", "next_reader",
+                                            "status", "scans", "last_scan", "route")}
+                    | {"passenger_boarded": b["passenger_id"] in boarded})
     return {
-        "now": now_ms(), "mode": C.MODE,
+        "now": now_ms(), "mode": C.MODE, "stream": bool(C.STREAM_NAME), "sim": simulator.status(), "auth": auth.enabled(),
         "summary": {"total_bags": len(bags), **counts,
                     "open_alerts": sum(not a["resolved"] for a in alerts),
                     "critical_alerts": sum(a["severity"] == "critical" and not a["resolved"] for a in alerts)},
         "flights": _flight_view(flights, bags, pax),
-        "bags": bags[:150],
+        "bags": view,
         "alerts": alerts,
     }
 
 
+@app.get("/api/dashboard")
+def dashboard():
+    """Everything the ops dashboard needs in one call (cached for 1 second)."""
+    if _cache["body"] is None or time.time() - _cache["at"] > 1.0:
+        _cache["body"], _cache["at"] = _build_dashboard(), time.time()
+    return {**_cache["body"], "now": now_ms()}
+
+
 @app.get("/api/bags/{tag_id}")
 def bag(tag_id: str):
+    if not C.ID_RE.match(tag_id):
+        raise HTTPException(422, "invalid tag id")
     b = get_store().get_bag(tag_id)
     if not b:
         raise HTTPException(404, "bag not found")
@@ -108,43 +175,93 @@ def bag(tag_id: str):
 
 
 @app.get("/api/alerts")
-def alerts(limit: int = 50):
+def alerts(limit: int = Query(50, ge=1, le=200)):
     return get_store().list_alerts(limit)
 
 
-@app.post("/api/alerts/{alert_id}/resolve")
-def resolve(alert_id: str):
-    get_store().resolve_alert(alert_id)
-    return {"ok": True}
-
-
-@app.post("/api/events")
+@app.post("/api/events", dependencies=[Depends(auth.require_ingest)])
 def ingest(events: Union[Event, List[Event]]):
     """Edge gateway ingestion: RFID scans, bag source messages, boarding, gate close."""
     batch = events if isinstance(events, list) else [events]
+    if not batch or len(batch) > C.MAX_BATCH:
+        raise HTTPException(422, f"send between 1 and {C.MAX_BATCH} events per request")
     payload = [e.model_dump(exclude_none=True) for e in batch]
-    alerts = publish_events(payload)
-    return {"accepted": len(payload), "alerts": alerts}
+    raised = publish_events(payload)
+    _invalidate()
+    return {"accepted": len(payload), "alerts": raised}
 
 
-@app.post("/api/sim/reset")
-def sim_reset():
-    return simulator.reset()
+admin = [Depends(auth.require_admin)]
 
 
-@app.post("/api/sim/step")
-def sim_step():
-    return simulator.step()
+@app.post("/api/admin/check", dependencies=admin)
+def admin_check():
+    return {"ok": True}
 
 
-@app.post("/api/sim/inject/{kind}")
-def sim_inject(kind: str, flight_id: Optional[str] = None):
-    return simulator.inject(kind, flight_id)
+@app.post("/api/alerts/{alert_id}/resolve", dependencies=admin)
+def resolve(alert_id: str):
+    if not C.ID_RE.match(alert_id) or not get_store().resolve_alert(alert_id):
+        raise HTTPException(404, "alert not found")
+    _invalidate()
+    return {"ok": True}
 
 
-@app.post("/api/flights/{flight_id}/close")
+@app.post("/api/flights/{flight_id}/close", dependencies=admin)
 def close_flight(flight_id: str):
-    return simulator.inject("close_flight", flight_id)
+    if not C.ID_RE.match(flight_id):
+        raise HTTPException(422, "invalid flight id")
+    r = simulator.inject("close_flight", flight_id)
+    _invalidate()
+    return r
+
+
+def _kick_runner():
+    """Start the simulator Lambda now instead of waiting for its next minute."""
+    if C.MODE == "aws" and C.SIM_FUNCTION_NAME:
+        try:
+            import boto3
+            boto3.client("lambda").invoke(FunctionName=C.SIM_FUNCTION_NAME, InvocationType="Event")
+        except Exception as exc:  # the schedule still starts it within a minute
+            print(f"could not start simulator now: {exc}")
+
+
+@app.post("/api/sim/start", dependencies=admin)
+def sim_start():
+    r = simulator.start()
+    _kick_runner()
+    _invalidate()
+    return r
+
+
+@app.post("/api/sim/stop", dependencies=admin)
+def sim_stop():
+    _invalidate()
+    return simulator.stop()
+
+
+@app.post("/api/sim/reset", dependencies=admin)
+def sim_reset():
+    r = simulator.reset()
+    _invalidate()
+    return r
+
+
+@app.post("/api/sim/step", dependencies=admin)
+def sim_step():
+    r = simulator.step()
+    _invalidate()
+    return r
+
+
+@app.post("/api/sim/inject/{kind}", dependencies=admin)
+def sim_inject(kind: Literal["misroute", "jam", "no_show", "unknown_tag", "clear_jams"],
+               flight_id: Optional[str] = None):
+    if flight_id is not None and not C.ID_RE.match(flight_id):
+        raise HTTPException(422, "invalid flight id")
+    r = simulator.inject(kind, flight_id)
+    _invalidate()
+    return r
 
 
 # Serve the built dashboard from the same Lambda when it is bundled (AWS deploy),

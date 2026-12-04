@@ -4,38 +4,48 @@ import json
 
 from . import engine
 from .store import get_store
-from .transport import notify, now_ms
+from .transport import emit_metrics, notify, now_ms, run_engine
+
+_mangum = None
 
 
 def api_handler(event, context):
     """HTTP API -> FastAPI (via Mangum)."""
-    from mangum import Mangum
-    from .api import app
     global _mangum
-    try:
-        _mangum
-    except NameError:
+    if _mangum is None:
+        from mangum import Mangum
+        from .api import app
         _mangum = Mangum(app, lifespan="off")
     return _mangum(event, context)
 
 
 def stream_handler(event, context):
-    """Kinesis -> reconciliation engine (the Flink job in the architecture)."""
-    store, raised, failures = get_store(), [], []
-    for rec in event.get("Records", []):
+    """Kinesis -> rules engine (the Flink job in the architecture).
+
+    Records are applied in order. On the first failure the rest of the batch is
+    reported back so Lambda retries from that record, keeping per-bag order."""
+    records, failures = event.get("Records", []), []
+    for i, rec in enumerate(records):
         try:
-            e = json.loads(base64.b64decode(rec["kinesis"]["data"]))
-            raised += engine.process(e, store)
-        except Exception as exc:  # report the record so Lambda retries just that one
+            run_engine([json.loads(base64.b64decode(rec["kinesis"]["data"]))])
+        except Exception as exc:
             print(f"failed record {rec['kinesis'].get('sequenceNumber')}: {exc}")
-            failures.append({"itemIdentifier": rec["kinesis"]["sequenceNumber"]})
-            break  # keep per-bag ordering: retry from here
-    notify(raised)
+            failures = [{"itemIdentifier": r["kinesis"]["sequenceNumber"]} for r in records[i:]]
+            break
     return {"batchItemFailures": failures}
 
 
 def sweep_handler(event, context):
-    """EventBridge schedule -> flag bags that missed a checkpoint."""
+    """EventBridge schedule (every minute) -> flag bags that missed a checkpoint."""
     alerts = engine.sweep(get_store(), now_ms())
     notify(alerts)
+    emit_metrics(0, len(alerts))
     return {"delayed": len(alerts)}
+
+
+def sim_handler(event, context):
+    """EventBridge schedule (every minute) or a direct kick from /api/sim/start.
+    Runs simulator steps until ~5 s before the Lambda times out, if the simulation is on."""
+    from . import simulator
+    seconds = max(0, context.get_remaining_time_in_millis() / 1000 - 5) if context else 50
+    return simulator.run_for(seconds)

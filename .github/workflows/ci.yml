@@ -7,7 +7,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: pip install -r backend/requirements-dev.txt "moto[dynamodb,kinesis,sns]"
+      - run: pip install -r backend/requirements-dev.txt "moto[dynamodb,kinesis,sns,secretsmanager]"
       - run: cd backend && python -m pytest -q
   frontend:
     runs-on: ubuntu-latest
@@ -16,3 +16,22 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 20 }
       - run: cd frontend && npm ci && npm run build
+  browser-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - run: pip install -r backend/requirements-dev.txt playwright && python -m playwright install --with-deps chromium
+      - run: cd frontend && npm ci && npm run build
+      - name: Start API (auth on) and dashboard
+        run: |
+          (cd backend && ADMIN_KEY=ci-admin INGEST_KEY=ci-ingest python -m uvicorn app.api:app --port 8000 &)
+          (cd frontend && npx vite preview --port 4173 &)
+          for i in $(seq 1 30); do curl -sf localhost:4173 >/dev/null && curl -sf localhost:8000/api/health >/dev/null && break; sleep 1; done
+      - run: mkdir -p shots && python scripts/e2e_dom_check.py --url http://localhost:4173 --admin-key ci-admin --screens shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: e2e-screenshots, path: shots }

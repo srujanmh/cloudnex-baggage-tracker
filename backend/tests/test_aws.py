@@ -1,4 +1,4 @@
-"""AWS-path test with moto: API -> Kinesis -> stream Lambda -> DynamoDB."""
+"""AWS-path tests with moto: API -> (Kinesis ->) engine -> DynamoDB, keys from Secrets Manager."""
 import base64
 import os
 
@@ -14,7 +14,9 @@ os.environ.setdefault("AWS_SECRET_ACCESS_KEY", "test")
 @pytest.fixture
 def aws(monkeypatch):
     import boto3
-    from app import config as C, store as S
+    from app import auth, config as C, store as S
+    monkeypatch.delenv("ADMIN_KEY", raising=False)
+    monkeypatch.delenv("INGEST_KEY", raising=False)
     with moto.mock_aws():
         ddb = boto3.client("dynamodb")
         ddb.create_table(
@@ -25,11 +27,20 @@ def aws(monkeypatch):
                                      "KeySchema": [{"AttributeName": "gsi1pk", "KeyType": "HASH"},
                                                    {"AttributeName": "gsi1sk", "KeyType": "RANGE"}]}])
         boto3.client("kinesis").create_stream(StreamName="events", ShardCount=1)
+        sm = boto3.client("secretsmanager")
+        admin = sm.create_secret(Name="admin", SecretString="adm-secret-1")["ARN"]
+        ingest = sm.create_secret(Name="ingest", SecretString="ing-secret-1")["ARN"]
         monkeypatch.setattr(C, "MODE", "aws")
         monkeypatch.setattr(C, "STREAM_NAME", "events")
+        monkeypatch.setattr(C, "ADMIN_KEY_SECRET_ARN", admin)
+        monkeypatch.setattr(C, "INGEST_KEY_SECRET_ARN", ingest)
+        monkeypatch.setattr(auth, "_cache", {})
         monkeypatch.setattr(S, "_store", S.DynamoStore("bags"))
         yield boto3.client("kinesis")
         monkeypatch.setattr(S, "_store", None)
+
+
+ADMIN, INGEST = {"X-Admin-Key": "adm-secret-1"}, {"X-Api-Key": "ing-secret-1"}
 
 
 def _drain(kinesis):
@@ -42,27 +53,38 @@ def _drain(kinesis):
     return stream_handler(event, None)
 
 
+def test_keys_come_from_secrets_manager_and_fail_closed(aws, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import auth, config as C
+    from app.api import app
+    c = TestClient(app)
+    assert c.post("/api/sim/reset").status_code == 401
+    assert c.post("/api/sim/reset", headers=INGEST).status_code == 401
+    assert c.post("/api/sim/reset", headers=ADMIN).json()["ok"]
+    monkeypatch.setattr(C, "ADMIN_KEY_SECRET_ARN", "arn:aws:secretsmanager:ap-south-1:1:secret:missing")
+    monkeypatch.setattr(auth, "_cache", {})
+    assert c.post("/api/sim/reset", headers=ADMIN).status_code == 401  # unreadable secret = closed
+
+
 def test_end_to_end_through_kinesis_and_dynamodb(aws):
     from fastapi.testclient import TestClient
     from app.api import app
     from app.store import get_store
     c = TestClient(app)
-    assert c.post("/api/sim/reset").json()["ok"]
+    assert c.post("/api/sim/reset", headers=ADMIN).json()["ok"]
     fid = c.get("/api/dashboard").json()["flights"][0]["flight_id"]
-    events = [
-        {"type": "BAG_CHECKED", "tag_id": "T1", "passenger_id": "P1", "passenger_name": "Asha", "flight_id": fid, "reader_id": "CHK-1"},
-    ]
-    assert c.post("/api/events", json=events).json()["accepted"] == 1
+    ev = {"type": "BAG_CHECKED", "tag_id": "T1", "passenger_id": "P1", "passenger_name": "Asha",
+          "flight_id": fid, "reader_id": "CHK-1"}
+    assert c.post("/api/events", json=ev, headers=INGEST).json()["accepted"] == 1
     assert _drain(aws) == {"batchItemFailures": []}
     bag = get_store().get_bag("T1")
     assert bag["next_reader"] == "SORT-A" and bag["status"] == "IN_TRANSIT"
-    c.post("/api/events", json={"type": "SCAN", "tag_id": "T1", "reader_id": "SORT-A"})
-    c.post("/api/events", json={"type": "SCAN", "tag_id": "T1", "reader_id": "MU-05"})
-    _drain(aws)
+    c.post("/api/events", json={"type": "SCAN", "tag_id": "T1", "reader_id": "SORT-A"}, headers=INGEST)
+    c.post("/api/events", json={"type": "SCAN", "tag_id": "T1", "reader_id": "MU-05"}, headers=INGEST)
+    _drain(aws)  # replays the whole stream: earlier events must be harmless the second time
     d = c.get("/api/dashboard").json()
-    assert d["summary"]["MISROUTED"] == 1
-    assert any(a["type"] == "MISROUTE" for a in d["alerts"])
-    assert c.post("/api/sim/step").status_code == 200
+    assert d["summary"]["MISROUTED"] == 1 and d["summary"]["total_bags"] == 1
+    assert [a["type"] for a in d["alerts"]].count("MISROUTE") == 1
 
 
 def test_direct_mode_without_kinesis(aws, monkeypatch):
@@ -72,13 +94,36 @@ def test_direct_mode_without_kinesis(aws, monkeypatch):
     from app.api import app
     monkeypatch.setattr(C, "STREAM_NAME", "")
     c = TestClient(app)
-    c.post("/api/sim/reset")
+    c.post("/api/sim/reset", headers=ADMIN)
     fid = c.get("/api/dashboard").json()["flights"][0]["flight_id"]
     c.post("/api/events", json={"type": "BAG_CHECKED", "tag_id": "D1", "passenger_id": "P9",
-                                "flight_id": fid, "reader_id": "CHK-2"})
-    c.post("/api/events", json={"type": "SCAN", "tag_id": "D1", "reader_id": "SORT-A"})
-    r = c.post("/api/events", json={"type": "SCAN", "tag_id": "D1", "reader_id": "MU-05"}).json()
+                                "flight_id": fid, "reader_id": "CHK-2"}, headers=INGEST)
+    c.post("/api/events", json={"type": "SCAN", "tag_id": "D1", "reader_id": "SORT-A"}, headers=INGEST)
+    r = c.post("/api/events", json={"type": "SCAN", "tag_id": "D1", "reader_id": "MU-05"}, headers=INGEST).json()
     assert r["alerts"][0]["type"] == "MISROUTE"
+
+
+def test_dynamo_versioning_lock_and_simulator(aws, monkeypatch):
+    from app import config as C, simulator
+    from app.store import ConflictError, get_store
+    monkeypatch.setattr(C, "STREAM_NAME", "")
+    s = get_store()
+    simulator.reset(running=False)
+    s.put_bag({"tag_id": "V1", "flight_id": "6E-2134", "status": "IN_TRANSIT"})
+    a, b = s.get_bag("V1"), s.get_bag("V1")
+    s.put_bag(a)
+    with pytest.raises(ConflictError):
+        s.put_bag(b)
+    with pytest.raises(ConflictError):
+        s.put_bag({"tag_id": "V1", "flight_id": "6E-2134"})  # blind create over an existing bag
+    assert s.acquire_lock("sim", "one", 60_000, 1_000)
+    assert not s.acquire_lock("sim", "two", 60_000, 2_000)
+    assert s.acquire_lock("sim", "two", 60_000, 70_000)  # expired lock can be taken over
+    s.release_lock("sim", "two")
+    import random
+    random.seed(7)
+    simulator.start()
     for _ in range(3):
-        assert c.post("/api/sim/step").status_code == 200
-    assert c.get("/api/dashboard").json()["summary"]["total_bags"] >= 1
+        simulator.step()
+    assert simulator.status()["running"] is True
+    assert len(s.list_bags()) >= 1

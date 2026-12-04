@@ -2,9 +2,9 @@ AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: >
   CloudNex 2K26 - Real-Time Airport Baggage Reconciliation & Conveyor Routing
-  Anomaly Tracker. RFID events -> Kinesis -> Lambda rules engine -> DynamoDB,
-  alerts via SNS, FastAPI on Lambda behind HTTP API, React dashboard on
-  S3 + CloudFront.
+  Anomaly Tracker. Edge events -> HTTP API -> Lambda rules engine (optionally via
+  Kinesis) -> DynamoDB, alerts via SNS, server-side simulator, CloudWatch
+  dashboard and alarms. The API Lambda also serves the React dashboard.
 
 Parameters:
   AlertEmail:
@@ -53,6 +53,8 @@ Globals:
         TABLE_NAME: !If [HasDR, !Ref GlobalBaggageTable, !Ref BaggageTable]
         STREAM_NAME: !If [HasKinesis, !Ref EventStream, ""]
         ALERT_TOPIC_ARN: !Ref AlertTopic
+        ADMIN_KEY_SECRET_ARN: !Ref AdminKeySecret
+        INGEST_KEY_SECRET_ARN: !Ref IngestKeySecret
     VpcConfig: !If
       - UseVpc
       - SecurityGroupIds: [!Ref LambdaSecurityGroup]
@@ -91,6 +93,7 @@ Resources:
           Projection: { ProjectionType: ALL }
       PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
       SSESpecification: { SSEEnabled: true }
+      TimeToLiveSpecification: { AttributeName: expires_at, Enabled: true }
 
   GlobalBaggageTable:
     Type: AWS::DynamoDB::GlobalTable
@@ -113,6 +116,7 @@ Resources:
             - { AttributeName: gsi1sk, KeyType: RANGE }
           Projection: { ProjectionType: ALL }
       SSESpecification: { SSEEnabled: true }
+      TimeToLiveSpecification: { AttributeName: expires_at, Enabled: true }
       Replicas:
         - Region: !Ref AWS::Region
           PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
@@ -134,21 +138,63 @@ Resources:
       Protocol: email
       Endpoint: !Ref AlertEmail
 
+  # ---------- Access keys (generated, never in code or git) ----------
+  AdminKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${AWS::StackName}/admin-key"
+      Description: Admin key for the baggage dashboard controls (header X-Admin-Key)
+      GenerateSecretString: { PasswordLength: 32, ExcludePunctuation: true, IncludeSpace: false }
+
+  IngestKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${AWS::StackName}/ingest-key"
+      Description: Key airport edge gateways use to POST events (header X-Api-Key)
+      GenerateSecretString: { PasswordLength: 32, ExcludePunctuation: true, IncludeSpace: false }
+
+  # ---------- Operations alarms (CloudWatch cannot publish to an aws/sns-encrypted topic) ----------
+  OpsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Baggage tracker operations
+
+  OpsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties:
+      TopicArn: !Ref OpsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
   # ---------- Compute ----------
   HttpApi:
     Type: AWS::Serverless::HttpApi
     Properties:
+      DefaultRouteSettings:            # protect the backend from floods
+        ThrottlingBurstLimit: 200
+        ThrottlingRateLimit: 100
       CorsConfiguration:
         AllowOrigins: ["*"]
         AllowMethods: ["GET", "POST", "OPTIONS"]
-        AllowHeaders: ["content-type"]
+        AllowHeaders: ["content-type", "x-admin-key", "x-api-key"]
 
   ApiFunction:
     Type: AWS::Serverless::Function
     Properties:
       Handler: app.handlers.api_handler
       Timeout: 29
+      Environment:
+        Variables:
+          SIM_FUNCTION_NAME: !Ref SimFunction
       Policies:
+        - Statement:
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: [!Ref AdminKeySecret, !Ref IngestKeySecret]
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !GetAtt SimFunction.Arn
         - DynamoDBCrudPolicy: { TableName: !If [HasDR, !Ref GlobalBaggageTable, !Ref BaggageTable] }
         - SNSPublishMessagePolicy: { TopicName: !GetAtt AlertTopic.TopicName }
         - !If
@@ -186,6 +232,8 @@ Resources:
             MaximumRetryAttempts: 3
             BisectBatchOnFunctionError: true
             FunctionResponseTypes: [ReportBatchItemFailures]
+            DestinationConfig:
+              OnFailure: { Type: SQS, Destination: !GetAtt StreamDeadLetterQueue.Arn }
 
   SweepFunction:
     Type: AWS::Serverless::Function
@@ -198,6 +246,136 @@ Resources:
         EveryMinute:
           Type: Schedule
           Properties: { Schedule: rate(1 minute) }
+
+  SimFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: app.handlers.sim_handler
+      Description: Demo simulator - runs steps every few seconds while switched on, auto-stops
+      Timeout: 60
+      MemorySize: 256
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !If [HasDR, !Ref GlobalBaggageTable, !Ref BaggageTable] }
+        - SNSPublishMessagePolicy: { TopicName: !GetAtt AlertTopic.TopicName }
+      Events:
+        EveryMinute:
+          Type: Schedule
+          Properties: { Schedule: rate(1 minute) }
+
+  StreamDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Condition: HasKinesis
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  # ---------- Monitoring ----------
+  ApiErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The API Lambda raised errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref ApiFunction }]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsTopic]
+      OKActions: [!Ref OpsTopic]
+
+  BackgroundErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The simulator or sweep Lambda raised errors
+      Metrics:
+        - Id: total
+          Expression: sim + sweep
+          ReturnData: true
+        - Id: sim
+          ReturnData: false
+          MetricStat:
+            Metric: { Namespace: AWS/Lambda, MetricName: Errors, Dimensions: [{ Name: FunctionName, Value: !Ref SimFunction }] }
+            Period: 300
+            Stat: Sum
+        - Id: sweep
+          ReturnData: false
+          MetricStat:
+            Metric: { Namespace: AWS/Lambda, MetricName: Errors, Dimensions: [{ Name: FunctionName, Value: !Ref SweepFunction }] }
+            Period: 300
+            Stat: Sum
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsTopic]
+
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The HTTP API returned server errors (5xx)
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions: [{ Name: ApiId, Value: !Ref HttpApi }]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsTopic]
+      OKActions: [!Ref OpsTopic]
+
+  ApiLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: p95 API latency above 2 seconds for 3 minutes
+      Namespace: AWS/ApiGateway
+      MetricName: Latency
+      Dimensions: [{ Name: ApiId, Value: !Ref HttpApi }]
+      ExtendedStatistic: p95
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 2000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsTopic]
+      OKActions: [!Ref OpsTopic]
+
+  ThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The API Lambda is being throttled (concurrency limit reached)
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions: [{ Name: FunctionName, Value: !Ref ApiFunction }]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsTopic]
+
+  OpsDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${AWS::StackName}-ops"
+      DashboardBody: !Sub
+        - |
+          {"widgets":[
+           {"type":"text","x":0,"y":0,"width":24,"height":2,"properties":{"markdown":"## Baggage tracker operations\nAPI traffic and errors, engine throughput and latency, Lambda health and DynamoDB load. Alarms email the ops topic."}},
+           {"type":"metric","x":0,"y":2,"width":8,"height":6,"properties":{"title":"API requests and errors","region":"${AWS::Region}","stat":"Sum","period":60,"metrics":[["AWS/ApiGateway","Count","ApiId","${HttpApi}"],[".","4xx",".","."],[".","5xx",".","."]]}},
+           {"type":"metric","x":8,"y":2,"width":8,"height":6,"properties":{"title":"API latency (ms)","region":"${AWS::Region}","period":60,"metrics":[["AWS/ApiGateway","Latency","ApiId","${HttpApi}",{"stat":"p50"}],["...",{"stat":"p95"}],["...",{"stat":"p99"}]]}},
+           {"type":"metric","x":16,"y":2,"width":8,"height":6,"properties":{"title":"Engine: events, alerts, latency per event (ms)","region":"${AWS::Region}","period":60,"metrics":[["CloudNex/Baggage","EventsProcessed",{"stat":"Sum"}],[".","AlertsRaised",{"stat":"Sum"}],[".","EngineLatencyMs",{"stat":"p95","yAxis":"right"}]]}},
+           {"type":"metric","x":0,"y":8,"width":8,"height":6,"properties":{"title":"Lambda errors and throttles","region":"${AWS::Region}","stat":"Sum","period":60,"metrics":[["AWS/Lambda","Errors","FunctionName","${ApiFunction}"],["...","${SimFunction}"],["...","${SweepFunction}"],[".","Throttles",".","${ApiFunction}"]]}},
+           {"type":"metric","x":8,"y":8,"width":8,"height":6,"properties":{"title":"Lambda duration p95 (ms)","region":"${AWS::Region}","stat":"p95","period":60,"metrics":[["AWS/Lambda","Duration","FunctionName","${ApiFunction}"],["...","${SweepFunction}"]]}},
+           {"type":"metric","x":16,"y":8,"width":8,"height":6,"properties":{"title":"DynamoDB load","region":"${AWS::Region}","stat":"Sum","period":60,"metrics":[["AWS/DynamoDB","ConsumedWriteCapacityUnits","TableName","${Table}"],[".","ConsumedReadCapacityUnits",".","."],[".","ThrottledRequests",".","."]]}},
+           {"type":"alarm","x":0,"y":14,"width":24,"height":3,"properties":{"title":"Alarms","alarms":["${ApiErrorsAlarm.Arn}","${BackgroundErrorsAlarm.Arn}","${Api5xxAlarm.Arn}","${ApiLatencyAlarm.Arn}","${ThrottlesAlarm.Arn}"]}}
+          ]}
+        - Table: !If [HasDR, !Ref GlobalBaggageTable, !Ref BaggageTable]
 
   # ---------- Dashboard hosting (private S3 + CloudFront OAC) ----------
   DashboardBucket:
@@ -338,6 +516,28 @@ Resources:
       SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
       SecurityGroupIds: [!Ref EndpointSecurityGroup]
 
+  SecretsManagerEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseVpc
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.secretsmanager"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+
+  LambdaEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseVpc
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.lambda"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+
   SnsEndpoint:
     Type: AWS::EC2::VPCEndpoint
     Condition: UseVpc
@@ -350,6 +550,15 @@ Resources:
       SecurityGroupIds: [!Ref EndpointSecurityGroup]
 
 Outputs:
+  AdminKeySecretName:
+    Description: Secrets Manager secret holding the admin key (open it in the console and choose Retrieve secret value)
+    Value: !Sub "${AWS::StackName}/admin-key"
+  IngestKeySecretName:
+    Description: Secrets Manager secret holding the edge ingest key
+    Value: !Sub "${AWS::StackName}/ingest-key"
+  OpsDashboardUrl:
+    Description: CloudWatch operations dashboard
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/${AWS::StackName}-ops"
   ApiUrl:
     Description: Dashboard + API base URL (dashboard at /, API at /api)
     Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"

@@ -2,9 +2,19 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ConveyorMap from './ConveyorMap.jsx'
 
 const API = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '')
+const KEY_STORE = 'cloudnex-admin-key'
 
-async function call(path, method = 'GET') {
-  const r = await fetch(`${API}${path}`, { method })
+function loadKey() {
+  try { return window.localStorage.getItem(KEY_STORE) || '' } catch { return '' }
+}
+function saveKey(k) {
+  try { k ? window.localStorage.setItem(KEY_STORE, k) : window.localStorage.removeItem(KEY_STORE) } catch { /* private mode */ }
+}
+
+async function call(path, method = 'GET', key = '') {
+  const headers = key ? { 'X-Admin-Key': key } : {}
+  const r = await fetch(`${API}${path}`, { method, headers })
+  if (r.status === 401) throw Object.assign(new Error('Admin key needed'), { status: 401 })
   if (!r.ok) throw new Error(`${r.status} ${path}`)
   return r.json()
 }
@@ -20,7 +30,7 @@ function ago(ts, now) {
 }
 
 function countdown(ms) {
-  if (ms <= 0) return 'departed'
+  if (ms <= 0) return 'now'
   const s = Math.round(ms / 1000)
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
 }
@@ -28,47 +38,67 @@ function countdown(ms) {
 export default function App() {
   const [data, setData] = useState(null)
   const [error, setError] = useState(null)
-  const [live, setLive] = useState(true)
   const [toast, setToast] = useState(null)
   const [filter, setFilter] = useState('ALL')
+  const [key, setKey] = useState(loadKey)
+  const [unlocking, setUnlocking] = useState(false)
+  const [draft, setDraft] = useState('')
   const busy = useRef(false)
+  const toastTimer = useRef(null)
 
   const refresh = useCallback(async () => {
+    if (busy.current) return
+    busy.current = true
     try {
       setData(await call('/api/dashboard'))
       setError(null)
     } catch (e) {
       setError(e.message)
+    } finally {
+      busy.current = false
     }
   }, [])
 
   useEffect(() => {
     refresh()
-    const id = setInterval(async () => {
-      if (busy.current) return
-      busy.current = true
-      try {
-        if (live) await call('/api/sim/step', 'POST')
-        await refresh()
-      } catch (e) {
-        setError(e.message)
-      } finally {
-        busy.current = false
-      }
-    }, 2000)
+    const id = setInterval(refresh, 2000) // the simulator runs on the server; the page only watches
     return () => clearInterval(id)
-  }, [live, refresh])
+  }, [refresh])
+
+  const say = msg => {
+    setToast(msg)
+    clearTimeout(toastTimer.current)
+    toastTimer.current = setTimeout(() => setToast(null), 4000)
+  }
+
+  const authNeeded = data?.auth
+  const canAct = !authNeeded || !!key
 
   const act = async (path, label) => {
+    if (!canAct) { setUnlocking(true); return }
     try {
-      const r = await call(path, 'POST')
-      setToast(r.ok === false ? `${label}: ${r.reason}` : `${label} ✓ ${r.tag_id || r.passenger_id || r.flight_id || ''}`)
+      const r = await call(path, 'POST', key)
+      say(r.ok === false ? `${label}: ${r.reason}` : `${label} ✓ ${r.tag_id || r.passenger_id || r.flight_id || ''}`)
       refresh()
     } catch (e) {
-      setToast(`${label} failed: ${e.message}`)
+      if (e.status === 401) { saveKey(''); setKey(''); setUnlocking(true); say('That admin key was not accepted') }
+      else say(`${label} failed: ${e.message}`)
     }
-    setTimeout(() => setToast(null), 3500)
   }
+
+  const unlock = async ev => {
+    ev.preventDefault()
+    const k = draft.trim()
+    if (!k) return
+    try {
+      await call('/api/admin/check', 'POST', k)
+      saveKey(k); setKey(k); setDraft(''); setUnlocking(false); say('Controls unlocked')
+    } catch {
+      say('That admin key was not accepted')
+    }
+  }
+
+  const lock = () => { saveKey(''); setKey(''); say('Controls locked') }
 
   const bags = useMemo(() => {
     if (!data) return []
@@ -78,10 +108,12 @@ export default function App() {
   }, [data, filter])
 
   if (!data) {
-    return <div className="loading">{error ? `Cannot reach API (${error}). Is the backend running?` : 'Connecting to baggage telemetry…'}</div>
+    return <div className="loading">{error ? `Cannot reach the API (${error}). Is the backend running?` : 'Connecting to baggage telemetry…'}</div>
   }
   const s = data.summary
   const now = data.now
+  const running = data.sim?.running
+  const modeLabel = data.mode === 'aws' ? (data.stream ? 'AWS · Kinesis → Lambda → DynamoDB' : 'AWS · Lambda → DynamoDB') : 'Local demo mode'
 
   return (
     <div className="app">
@@ -94,12 +126,29 @@ export default function App() {
           </div>
         </div>
         <div className="controls">
-          <span className={`mode ${data.mode}`}>{data.mode === 'aws' ? 'AWS · Kinesis + Lambda + DynamoDB' : 'Local demo mode'}</span>
+          <span className={`mode ${data.mode}`}>{modeLabel}</span>
           <span className={`dot ${error ? 'bad' : 'ok'}`} title={error || 'Live'} />
-          <button className={live ? 'primary' : ''} onClick={() => setLive(v => !v)}>{live ? '❚❚ Pause simulation' : '▶ Run simulation'}</button>
-          <button onClick={() => act('/api/sim/reset', 'Reset')}>↺ Reset day</button>
+          <span className={`simstate ${running ? 'on' : ''}`}>
+            {running ? `Simulation running · stops in ${countdown(data.sim.stop_at - now)}` : 'Simulation stopped'}
+          </span>
+          {running
+            ? <button disabled={!canAct} onClick={() => act('/api/sim/stop', 'Stop')}>❚❚ Stop</button>
+            : <button className="primary" disabled={!canAct} onClick={() => act('/api/sim/start', 'Start')}>▶ Start simulation</button>}
+          <button disabled={!canAct} onClick={() => act('/api/sim/reset', 'Reset')}>↺ Reset day</button>
+          {authNeeded && (key
+            ? <button className="lockbtn" onClick={lock} title="Forget the admin key on this browser">🔓 Admin</button>
+            : <button className="lockbtn" onClick={() => setUnlocking(v => !v)}>🔒 View only · Unlock</button>)}
         </div>
       </header>
+
+      {unlocking && authNeeded && !key && (
+        <form className="unlock" onSubmit={unlock}>
+          <span>Admin key (AWS Secrets Manager → <code>cloudnex-baggage/admin-key</code>):</span>
+          <input type="password" autoComplete="off" value={draft} onChange={e => setDraft(e.target.value)} placeholder="paste the admin key" autoFocus />
+          <button type="submit" className="primary">Unlock controls</button>
+          <button type="button" onClick={() => setUnlocking(false)}>Cancel</button>
+        </form>
+      )}
 
       <section className="kpis">
         <Kpi label="Bags tracked" value={s.total_bags} />
@@ -113,11 +162,12 @@ export default function App() {
 
       <section className="inject">
         <span>Inject anomaly:</span>
-        <button onClick={() => act('/api/sim/inject/misroute', 'Misroute')}>⤳ Misroute a bag</button>
-        <button onClick={() => act('/api/sim/inject/jam', 'Conveyor jam')}>⛔ Jam a bag</button>
-        <button onClick={() => act('/api/sim/inject/no_show', 'Passenger no-show')}>🚶 Passenger no-show</button>
-        <button onClick={() => act('/api/sim/inject/unknown_tag', 'Unknown tag')}>？ Unknown tag read</button>
-        <button onClick={() => act('/api/sim/inject/clear_jams', 'Clear jams')}>✓ Clear jams</button>
+        <button disabled={!canAct} onClick={() => act('/api/sim/inject/misroute', 'Misroute')}>⤳ Misroute a bag</button>
+        <button disabled={!canAct} onClick={() => act('/api/sim/inject/jam', 'Conveyor jam')}>⛔ Jam a bag</button>
+        <button disabled={!canAct} onClick={() => act('/api/sim/inject/no_show', 'Passenger no-show')}>🚶 Passenger no-show</button>
+        <button disabled={!canAct} onClick={() => act('/api/sim/inject/unknown_tag', 'Unknown tag')}>？ Unknown tag read</button>
+        <button disabled={!canAct} onClick={() => act('/api/sim/inject/clear_jams', 'Clear jams')}>✓ Clear jams</button>
+        {!canAct && <span className="muted small">Unlock with the admin key to use the controls</span>}
         {toast && <span className="toast">{toast}</span>}
       </section>
 
@@ -130,7 +180,7 @@ export default function App() {
         <div className="panel alerts">
           <h2>Alerts <small>{s.open_alerts} open</small></h2>
           <div className="alert-list">
-            {data.alerts.length === 0 && <div className="empty">No anomalies yet. Try injecting one.</div>}
+            {data.alerts.length === 0 && <div className="empty">No anomalies yet.</div>}
             {data.alerts.map(a => (
               <div key={a.alert_id} className={`alert ${a.severity} ${a.resolved ? 'resolved' : ''}`}>
                 <div className="alert-top">
@@ -140,7 +190,7 @@ export default function App() {
                 </div>
                 <div className="msg">{a.message}</div>
                 <div className="action">→ {a.action}</div>
-                {!a.resolved && <button className="tiny" onClick={() => act(`/api/alerts/${a.alert_id}/resolve`, 'Resolved')}>Mark handled</button>}
+                {!a.resolved && canAct && <button className="tiny" onClick={() => act(`/api/alerts/${a.alert_id}/resolve`, 'Resolved')}>Mark handled</button>}
               </div>
             ))}
           </div>
@@ -158,7 +208,7 @@ export default function App() {
                   {f.status === 'CLOSED' ? 'Closed' : left < 150000 ? 'Boarding' : 'Check-in'}
                 </span>
               </div>
-              <div className="muted small">Chute {f.chute} · {f.status === 'CLOSED' ? 'reconciled at gate close' : `departs in ${countdown(left)}`}</div>
+              <div className="muted small">Chute {f.chute} · {f.status === 'CLOSED' ? 'reconciled at gate close' : `gate closes in ${countdown(left)}`}</div>
               <Bar label="Bags loaded" a={f.loaded} b={f.bags} />
               <Bar label="Passengers boarded" a={f.boarded} b={f.bags} tone="violet" />
               {f.status === 'CLOSED' ? (
@@ -170,7 +220,7 @@ export default function App() {
               ) : (
                 <div className="frow">
                   <span className={f.at_risk ? 'risk' : 'muted small'}>{f.at_risk ? `${f.at_risk} bag(s) at risk` : 'No bags at risk'}</span>
-                  <button className="tiny" onClick={() => act(`/api/flights/${f.flight_id}/close`, `Close ${f.flight_id}`)}>Close gate</button>
+                  <button className="tiny" disabled={!canAct} onClick={() => act(`/api/flights/${f.flight_id}/close`, `Close ${f.flight_id}`)}>Close gate</button>
                 </div>
               )}
             </div>
@@ -209,7 +259,7 @@ export default function App() {
         {bags.length === 0 && <div className="empty">No bags match this filter.</div>}
       </div>
 
-      <footer>Team Void · GM University · CloudNex 2K26 — RFID → Kinesis → Lambda rules engine → DynamoDB → this dashboard</footer>
+      <footer>Team Void · GM University · CloudNex 2K26 — RFID readers → API Gateway → Lambda rules engine → DynamoDB → this dashboard</footer>
     </div>
   )
 }

@@ -1,0 +1,48 @@
+name: loadtest
+on:
+  workflow_dispatch:
+    inputs:
+      rate:
+        description: Target events per minute
+        default: "10000"
+      seconds:
+        description: Duration in seconds
+        default: "60"
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  STACK: cloudnex-baggage
+  ROLE_ARN: arn:aws:iam::359428598892:role/cloudnex-github-deploy
+
+jobs:
+  load:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Look up the API and keys (masked in logs)
+        run: |
+          URL=$(aws cloudformation describe-stacks --stack-name $STACK --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
+          INGEST=$(aws secretsmanager get-secret-value --secret-id $STACK/ingest-key --query SecretString --output text)
+          ADMIN=$(aws secretsmanager get-secret-value --secret-id $STACK/admin-key --query SecretString --output text)
+          echo "::add-mask::$INGEST"; echo "::add-mask::$ADMIN"
+          echo "API=$URL" >> $GITHUB_ENV; echo "INGEST=$INGEST" >> $GITHUB_ENV; echo "ADMIN=$ADMIN" >> $GITHUB_ENV
+      - name: Fresh day so flights are open
+        run: curl -sf -X POST -H "X-Admin-Key: $ADMIN" "$API/api/sim/reset" > /dev/null
+      - name: Run load test
+        run: python3 scripts/loadtest.py --api "$API" --key "$INGEST" --rate ${{ inputs.rate }} --seconds ${{ inputs.seconds }} --summary summary.md
+      - name: Publish result
+        if: always()
+        run: |
+          [ -f summary.md ] && cat summary.md >> $GITHUB_STEP_SUMMARY || true
+          cat summary.md || true
+      - name: Clean up demo data
+        if: always()
+        run: curl -sf -X POST -H "X-Admin-Key: $ADMIN" "$API/api/sim/reset" > /dev/null || true

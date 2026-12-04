@@ -1,0 +1,49 @@
+name: e2e-live
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: [deploy-aws]
+    types: [completed]
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  STACK: cloudnex-baggage
+  ROLE_ARN: arn:aws:iam::359428598892:role/cloudnex-github-deploy
+
+jobs:
+  live:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install playwright && python -m playwright install --with-deps chromium
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Look up the live URL and admin key (masked)
+        run: |
+          URL=$(aws cloudformation describe-stacks --stack-name $STACK --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
+          ADMIN=$(aws secretsmanager get-secret-value --secret-id $STACK/admin-key --query SecretString --output text)
+          echo "::add-mask::$ADMIN"
+          echo "API=$URL" >> $GITHUB_ENV; echo "ADMIN=$ADMIN" >> $GITHUB_ENV
+      - run: mkdir -p shots && python scripts/e2e_dom_check.py --url "$API" --admin-key "$ADMIN" --screens shots | tee e2e.txt
+      - name: Summary
+        if: always()
+        run: |
+          echo '### Live browser check' >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY; cat e2e.txt >> $GITHUB_STEP_SUMMARY || true; echo '```' >> $GITHUB_STEP_SUMMARY
+      - name: Leave a fresh day running for viewers
+        if: always()
+        run: |
+          curl -sf -X POST -H "X-Admin-Key: $ADMIN" "$API/api/sim/reset" >/dev/null || true
+          curl -sf -X POST -H "X-Admin-Key: $ADMIN" "$API/api/sim/start" >/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: live-screenshots, path: shots }

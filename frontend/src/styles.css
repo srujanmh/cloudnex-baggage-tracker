@@ -122,3 +122,11 @@ footer { color: var(--muted); font-size: 12px; text-align: center; margin-top: 1
 @media (max-width: 640px) {
   .kpis, .flights { grid-template-columns: 1fr 1fr; } table { font-size: 12px; } th:nth-child(5), td:nth-child(5), th:nth-child(8), td:nth-child(8) { display: none; }
 }
+
+button:disabled { opacity: .45; cursor: not-allowed; border-color: var(--line); }
+.simstate { font-size: 12px; font-weight: 600; color: var(--muted); }
+.simstate.on { color: var(--green); }
+.lockbtn { background: transparent; }
+.unlock { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 12px; padding: 10px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; font-size: 13px; color: var(--muted); }
+.unlock code { color: var(--teal); }
+.unlock input { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; min-width: 260px; }

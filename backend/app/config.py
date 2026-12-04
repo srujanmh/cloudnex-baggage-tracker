@@ -1,14 +1,21 @@
-"""Airport layout, flights and timing rules used by the engine and the simulator.
+"""Airport layout, flights, timing rules and runtime settings.
 
 Times are in seconds of real time. The demo runs on a compressed clock so a full
 flight cycle (check-in -> gate close) fits into a few minutes.
 """
 import os
+import re
 
 MODE = os.getenv("APP_MODE", "local")  # "local" (in-memory) or "aws"
 TABLE_NAME = os.getenv("TABLE_NAME", "")
 STREAM_NAME = os.getenv("STREAM_NAME", "")
 ALERT_TOPIC_ARN = os.getenv("ALERT_TOPIC_ARN", "")
+SIM_FUNCTION_NAME = os.getenv("SIM_FUNCTION_NAME", "")
+
+# Access keys. On AWS they live in Secrets Manager (ARNs below). Locally, set
+# ADMIN_KEY / INGEST_KEY to switch auth on; with neither set, local mode is open.
+ADMIN_KEY_SECRET_ARN = os.getenv("ADMIN_KEY_SECRET_ARN", "")
+INGEST_KEY_SECRET_ARN = os.getenv("INGEST_KEY_SECRET_ARN", "")
 
 CHECKIN_READERS = ["CHK-1", "CHK-2", "CHK-3"]
 SORTER = "SORT-A"
@@ -27,9 +34,19 @@ FLIGHTS = [
     {"flight_id": "QP-1402", "dest": "MAA", "chute": "MU-06", "departure_in": 570},
 ]
 
-# Boarding opens this many seconds before departure; bags arriving at the
-# chute after "bag cut-off" are flagged as at risk.
+# Boarding opens this many seconds before departure.
 BOARDING_WINDOW = 150
+
+# Server-side simulator: one step every SIM_STEP_SECONDS while enabled; it
+# switches itself off SIM_AUTO_STOP_MINUTES after the last start.
+SIM_STEP_SECONDS = 3
+SIM_AUTO_STOP_MINUTES = 45
+
+# Input limits for the ingestion API.
+MAX_BATCH = 500
+MAX_FUTURE_SKEW_MS = 5 * 60 * 1000
+MAX_PAST_AGE_MS = 24 * 3600 * 1000
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,31}$")
 
 
 def load_reader(flight_id: str) -> str:
@@ -48,3 +65,9 @@ def step_kind(reader: str) -> str:
     if reader.startswith("LOAD-"):
         return "LOAD"
     return "CHECKIN"
+
+
+def is_known_reader(reader: str) -> bool:
+    if reader in CHECKIN_READERS or reader == SORTER or reader in CHUTES:
+        return True
+    return reader.startswith("LOAD-") and bool(ID_RE.match(reader[5:]))
