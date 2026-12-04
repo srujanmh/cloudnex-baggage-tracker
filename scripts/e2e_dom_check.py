@@ -145,14 +145,14 @@ def main():
               page.inner_text(".kpis .kpi .kv"))
         check("suitcases drawn on map", wait_for(lambda: len(page.query_selector_all(".conveyor .bag")) > 0, 20))
         check("suitcase tooltip", page.query_selector(".conveyor g > title") is not None)
-        check("bag rows in table", wait_for(lambda: len(page.query_selector_all("tbody tr")) > 0, 20))
+        check("bag rows in table", wait_for(lambda: len(page.query_selector_all("table:not(.cwtable) tbody tr")) > 0, 20))
         check("bags move to the sorter", wait_for(
             lambda: any(t.inner_text().startswith("SORT-A") or t.inner_text().startswith("MU-")
-                        for t in page.query_selector_all("tbody td:nth-child(4)")), 90))
+                        for t in page.query_selector_all("table:not(.cwtable) tbody td:nth-child(4)")), 90))
 
         # ---------- 5. Anomalies ----------
         wait_for(lambda: any(t.inner_text().startswith("MU") or t.inner_text().startswith("SORT")
-                             for t in page.query_selector_all("tbody td:nth-child(5)")), 60)
+                             for t in page.query_selector_all("table:not(.cwtable) tbody td:nth-child(5)")), 60)
         page.click(".inject button:has-text('Misroute a bag')")
         check("misroute injected", wait_for(lambda: "Misroute ✓" in toast(), 10), toast())
         check("MISROUTE alert shown", wait_for(lambda: "MISROUTE" in alert_types(), 20), str(alert_types()[:5]))
@@ -170,12 +170,12 @@ def main():
 
         # ---------- 6. Filters ----------
         page.click(".filters >> text=Needs attention")
-        statuses = [s.inner_text() for s in page.query_selector_all("tbody .status")]
+        statuses = [s.inner_text() for s in page.query_selector_all("table:not(.cwtable) tbody .status")]
         check("'Needs attention' shows only problem bags",
               statuses and all(s in ("Delayed", "Misrouted", "Offloaded", "Left behind") for s in statuses), str(statuses))
         first_flight = page.query_selector_all(".filters button")[2].inner_text()
         page.click(f".filters >> text={first_flight}")
-        flights_col = {t.inner_text() for t in page.query_selector_all("tbody td:nth-child(3)")}
+        flights_col = {t.inner_text() for t in page.query_selector_all("table:not(.cwtable) tbody td:nth-child(3)")}
         check("flight filter", flights_col <= {first_flight}, str(flights_col))
         page.click(".filters >> text=All")
 
