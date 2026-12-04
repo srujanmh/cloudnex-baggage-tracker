@@ -130,3 +130,4 @@ button:disabled { opacity: .45; cursor: not-allowed; border-color: var(--line); 
 .unlock { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 12px; padding: 10px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; font-size: 13px; color: var(--muted); }
 .unlock code { color: var(--teal); }
 .unlock input { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; min-width: 260px; }
+.table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }

@@ -194,6 +194,10 @@ def main():
         phone.wait_for_selector(".kpi")
         overflow = phone.evaluate("document.documentElement.scrollWidth - window.innerWidth")
         check("phone: no sideways scrolling", overflow <= 2, f"{overflow}px")
+        phone.add_style_tag(content="*{font-family:'DejaVu Sans',Verdana,sans-serif !important}")
+        phone.wait_for_timeout(300)
+        overflow = phone.evaluate("document.documentElement.scrollWidth - window.innerWidth")
+        check("phone: no sideways scrolling with a wide fallback font", overflow <= 2, f"{overflow}px")
         if a.screens:
             phone.screenshot(path=f"{a.screens}/dashboard-phone.png", full_page=True)
 

@@ -237,6 +237,7 @@ export default function App() {
             ))}
           </div>
         </div>
+        <div className="table-wrap">
         <table>
           <thead>
             <tr><th>Bag tag</th><th>Passenger</th><th>Flight</th><th>Last seen</th><th>Next reader</th><th>Status</th><th>Pax boarded</th><th>Scans</th></tr>
@@ -256,6 +257,7 @@ export default function App() {
             ))}
           </tbody>
         </table>
+        </div>
         {bags.length === 0 && <div className="empty">No bags match this filter.</div>}
       </div>
 

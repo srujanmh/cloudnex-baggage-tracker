@@ -33,7 +33,10 @@ jobs:
           ADMIN=$(aws secretsmanager get-secret-value --secret-id $STACK/admin-key --query SecretString --output text)
           echo "::add-mask::$ADMIN"
           echo "API=$URL" >> $GITHUB_ENV; echo "ADMIN=$ADMIN" >> $GITHUB_ENV
-      - run: mkdir -p shots && python scripts/e2e_dom_check.py --url "$API" --admin-key "$ADMIN" --screens shots | tee e2e.txt
+      - name: Browser check of every feature on the live site
+        run: |
+          set -o pipefail
+          mkdir -p shots && python scripts/e2e_dom_check.py --url "$API" --admin-key "$ADMIN" --screens shots | tee e2e.txt
       - name: Summary
         if: always()
         run: |
