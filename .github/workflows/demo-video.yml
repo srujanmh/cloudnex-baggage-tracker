@@ -1,0 +1,48 @@
+name: demo-video
+# Films a captioned demo of the live site and publishes it to the demo-video branch.
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: write
+
+concurrency: { group: live-site, cancel-in-progress: false }
+
+env:
+  AWS_REGION: ap-south-1
+  STACK: cloudnex-baggage
+  ROLE_ARN: arn:aws:iam::359428598892:role/cloudnex-github-deploy
+
+jobs:
+  film:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-noto-color-emoji fonts-inter >/dev/null
+          pip install playwright && python -m playwright install --with-deps chromium
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Film the live site
+        run: |
+          URL=$(aws cloudformation describe-stacks --stack-name $STACK --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
+          ADMIN=$(aws secretsmanager get-secret-value --secret-id $STACK/admin-key --query SecretString --output text)
+          echo "::add-mask::$ADMIN"
+          python scripts/demo_video.py --url "$URL" --admin-key "$ADMIN" --out demo
+          # leave a fresh running day for the judges
+          curl -sf -X POST -H "X-Admin-Key: $ADMIN" "$URL/api/sim/reset" >/dev/null
+          curl -sf -X POST -H "X-Admin-Key: $ADMIN" "$URL/api/sim/start" >/dev/null
+          ls -la demo | grep -v frames
+      - name: Publish to the demo-video branch
+        run: |
+          mkdir pub && cp demo/CloudNex-demo.mp4 demo/CloudNex-demo.srt pub/
+          cd pub && git init -q -b demo-video && git add . \
+            && git -c user.name="github-actions" -c user.email="github-actions@users.noreply.github.com" commit -qm "Demo video ($GITHUB_SHA)" \
+            && git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" demo-video
+      - uses: actions/upload-artifact@v4
+        with: { name: demo-video, path: pub/ }
