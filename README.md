@@ -6,12 +6,13 @@
 
 | What | Link |
 |---|---|
-| **Live dashboard** (view-only; unlock with the admin key) | https://vvn6akr49d.execute-api.ap-south-1.amazonaws.com |
+| **Live dashboard** (view-only; staff and passengers sign in) | https://vvn6akr49d.execute-api.ap-south-1.amazonaws.com |
 | CloudWatch ops dashboard (AWS sign-in) | https://ap-south-1.console.aws.amazon.com/cloudwatch/home?region=ap-south-1#dashboards/dashboard/cloudnex-baggage-ops |
 | CloudWatch alarms (AWS sign-in) | https://ap-south-1.console.aws.amazon.com/cloudwatch/home?region=ap-south-1#alarmsV2:?search=cloudnex-baggage |
 | Live CloudWatch figures as JSON | https://vvn6akr49d.execute-api.ap-south-1.amazonaws.com/api/cloudwatch |
 | Repository | https://github.com/srujanmh/cloudnex-baggage-tracker |
 | Deploys, tests and audits | https://github.com/srujanmh/cloudnex-baggage-tracker/actions |
+| Add a staff account | Actions → **add-staff** → Run workflow (email + name); Cognito emails a temporary password |
 | Admin key / ingest key | AWS Secrets Manager → `cloudnex-baggage/admin-key` · `cloudnex-baggage/ingest-key` → *Retrieve secret value* |
 
 Region: **ap-south-1 (Mumbai)** · Stack: **`cloudnex-baggage`** · GitHub Actions deploys every push to `main`, signing in to AWS through an OIDC role, so no access keys are stored.
@@ -20,11 +21,12 @@ Region: **ap-south-1 (Mumbai)** · Stack: **`cloudnex-baggage`** · GitHub Actio
 
 | Check | Result |
 |---|---|
-| Backend tests | 43 / 43 passed |
+| Backend tests | 56 / 56 passed |
 | Lint (ruff) · known vulnerabilities (pip-audit, npm audit) | clean · none |
 | Browser test, local / live site | 61 / 61 · 69 / 69 passed |
-| AWS resource audit (`audit` workflow) | 41 passed, 0 failed |
-| Live API audit: every endpoint, key, validation rule and alert type | 49 / 49 passed |
+| Live sign-in + real-time push test (real Cognito, throwaway accounts) | 18 / 18 passed · new alert on the staff board in 0.8 s |
+| AWS resource audit (`audit` workflow) | 59 passed, 0 failed |
+| Live API audit: every endpoint, key, sign-in rule, validation rule and alert type | 55 / 55 passed |
 | Load test | ≈9,860 events/min, 0 errors, 42 / 42 misroutes caught |
 | Waiting on AWS account verification | Kinesis, CloudFront hosting, DR replica |
 
@@ -116,10 +118,26 @@ The deployed stack runs **API Gateway → FastAPI on Lambda → DynamoDB**, with
 | `DRRegion=ap-south-2` | DynamoDB global-table replica in Hyderabad | region must be enabled |
 | `DeployInVpc=true` | Lambdas in private subnets reaching AWS only through VPC endpoints | optional |
 
+## Sign-in and real-time updates
+
+| Who | How they get in | What they see |
+|---|---|---|
+| **Anyone** | just open the link | the ops board, view-only, passenger surnames shortened (*Aarav S.*) |
+| **Passenger** | **🔒 Sign in → New passenger? Create account** (name, email, password, 6-digit email code) | **My bags**: each of their bags on a live tracker (checked in → sorting → gate belt → aircraft), plain-language updates, and optional email alerts. Only their own bags. |
+| **Staff** | invited with the **add-staff** workflow; sign in with the emailed temporary password, then choose their own | the full board with every control and full names |
+| **Automation / CI** | admin key / ingest key headers | as before |
+
+- **Sign-in** is **Amazon Cognito** (email + password, verified email, 8+ characters with a number). The browser sends the Cognito ID token; the API checks its signature (the pool's JWKS), issuer, audience, expiry and type. The `staff` group gives admin rights; a passenger's token cannot use staff routes.
+- **Passengers get bags** by **booking a demo trip** (a bag is checked in for them on a real simulated flight and moves like any other) or by **claiming** a bag they already have with its tag + their surname.
+- **Real-time:** every change to a bag and every new alert flows **DynamoDB stream → push Lambda → API Gateway WebSocket** to open browsers within about a second. Staff and viewers get board updates; each passenger only gets their own bags. Connecting with an invalid token is refused. The page still polls slowly as a safety net.
+- **Email alerts (Amazon SNS):** a passenger switches them on in *My bags*; AWS sends a one-time *Confirm subscription* email. After that they get an email when their bag is misrouted, delayed, on the wrong aircraft, offloaded, misses the flight, and when it is on board. One SNS topic with a per-passenger **filter policy**, so nobody receives anyone else's messages.
+- **SMS** is not switched on: a new AWS account's SNS SMS is in a sandbox, and India also needs DLT sender registration.
+- Accounts and open connections survive **Reset day**.
+
 ## Using the dashboard
 
 - Anyone with the link sees the dashboard **view-only**.
-- Click **🔒 View only · Unlock** and paste the admin key to get the controls. The key lives in AWS Secrets Manager as `cloudnex-baggage/admin-key` (Secrets Manager → the secret → *Retrieve secret value*). The browser remembers it until you lock again.
+- Staff click **🔒 View only · Sign in**. The admin key still works in the same panel (AWS Secrets Manager → `cloudnex-baggage/admin-key` → *Retrieve secret value*); the browser remembers it until you lock again.
 - **Start simulation** runs the airport on the server (check-ins, conveyor scans, boarding, gate closes). It stops by itself after 45 minutes, so nothing runs up a bill overnight. **Stop** and **Reset day** do what they say.
 - The **Inject** buttons trigger each anomaly on demand: misroute, jam, no-show, unknown tag, clear jams. **Close gate** on a flight card runs reconciliation.
 - **Mark handled** on an alert resolves it.
@@ -167,7 +185,7 @@ Where to see it:
 
 ## API
 
-Reads are public. Writes need a key in a header:
+Board reads are public. Passenger routes need a Cognito ID token (`Authorization: Bearer …`). Writes need a key in a header or a staff token:
 - **Ingest key** `X-Api-Key`, from Secrets Manager `cloudnex-baggage/ingest-key`, for edge devices.
 - **Admin key** `X-Admin-Key`, from `cloudnex-baggage/admin-key`, for staff actions. It also works for ingest.
 
@@ -176,8 +194,12 @@ Reads are public. Writes need a key in a header:
 | GET | `/api/health` · `/api/layout` · `/api/dashboard` | — | Status, airport layout, and summary/flights/bags/alerts in one call |
 | GET | `/api/cloudwatch` | — | Live CloudWatch metrics, alarm states and important log lines |
 | GET | `/api/bags/{tag}` · `/api/alerts?limit=` | — | One bag with its route; recent alerts |
+| GET | `/api/config` | — | Cognito pool/client IDs and the WebSocket URL for the browser |
+| GET | `/api/me` | passenger | The signed-in passenger's bags, updates, bookable flights, email-alert status |
+| POST | `/api/me/trip` · `/api/me/claim` · `/api/me/alerts` | passenger | Book a demo trip · claim a bag (tag + surname) · email alerts on/off |
+| WS | `wss://…/live?token=<ID token>` | optional | Real-time updates (no token = public viewer) |
 | POST | `/api/events` | ingest | `BAG_CHECKED`, `SCAN`, `BOARDED`, `FLIGHT_CLOSE` (one event or a list of up to 500) |
-| POST | `/api/alerts/{id}/resolve` | admin | Mark an alert handled |
+| POST | `/api/alerts/{id}/resolve` | admin or staff | Mark an alert handled |
 | POST | `/api/flights/{id}/close` | admin | Close the gate and run reconciliation |
 | POST | `/api/sim/start` · `stop` · `reset` · `step` | admin | Simulator |
 | POST | `/api/sim/inject/{misroute,jam,no_show,unknown_tag,clear_jams}` | admin | Trigger an anomaly |
@@ -195,11 +217,12 @@ curl -X POST $API/api/events \
 ## Tests
 
 ```
-cd backend && python -m pytest -q          # 43 tests
+cd backend && python -m pytest -q          # 56 tests
 python scripts/e2e_dom_check.py --url http://localhost:5173 --admin-key <key>   # 61 browser checks locally, 69 on AWS
-python scripts/api_audit.py --url <api-url> --admin-key <key> --ingest-key <key>   # 49 live API checks
+python scripts/api_audit.py --url <api-url> --admin-key <key> --ingest-key <key>   # 55 live API checks
+python scripts/e2e_signin_live.py ...       # 18 live sign-in + push checks (the e2e-live workflow creates and deletes the test accounts)
 ```
 
-- **Backend (43):** rules engine (every alert type, replays, out-of-order reads, gate-close idempotency, write conflicts), API auth on every write route, payload validation, simulator start/stop/auto-stop and locking, and AWS paths on moto (Secrets Manager, Kinesis → stream Lambda → DynamoDB, CloudWatch metrics/alarms/logs read-back, and that only metrics and WARN/ERROR lines are logged).
+- **Backend (56):** Cognito tokens (forged, expired, wrong audience/issuer/type refused), staff vs passenger rights, passengers see only their own bags, surname masking, trip booking and claiming, WebSocket connect rules, who receives which push, stale connections removed, emails only to opted-in owners; rules engine (every alert type, replays, out-of-order reads, gate-close idempotency, write conflicts), API auth on every write route, payload validation, simulator start/stop/auto-stop and locking, and AWS paths on moto (Secrets Manager, Kinesis → stream Lambda → DynamoDB, CloudWatch metrics/alarms/logs read-back, and that only metrics and WARN/ERROR lines are logged).
 - **Browser (Playwright):** every panel and map element, the CloudWatch panel (live tiles, alarms, Lambda rows, alert lines arriving in the log), view-only mode, unlock, live simulation, each injected anomaly and its alert, filters, resolve, gate close and reconciliation, phone layout, and no console errors.
 - CI (`ci`) runs the tests, lint and vulnerability scans on every push; `e2e-live` runs the browser checks against the deployed site after each deploy; `audit` checks every AWS resource and every live endpoint; `loadtest` measures throughput. Run the last two from the Actions tab.
