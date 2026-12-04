@@ -85,7 +85,7 @@ The Round 1 design uses Managed Apache Flink. For the build we run the same rule
 
 ## Live configuration today
 
-The deployed stack runs **API Gateway → FastAPI on Lambda → DynamoDB**, with SNS alerts, EventBridge schedules, Secrets Manager keys and CloudWatch alarms. The dashboard is served by the same API. Three parts are switched off until AWS finishes verifying the new account, and each one is a single parameter:
+The deployed stack runs **API Gateway → FastAPI on Lambda → DynamoDB**, with SNS alerts, EventBridge schedules, Secrets Manager keys, and CloudWatch metrics, logs and alarms shown live in the dashboard. The dashboard is served by the same API. Three parts are switched off until AWS finishes verifying the new account, and each one is a single parameter:
 
 | Parameter | What it turns on | Status |
 |---|---|---|
@@ -131,11 +131,17 @@ To deploy from your own machine instead you need AWS CLI v2, AWS SAM CLI, Python
 
 Confirm the SNS email to receive alerts. Tear down after the event with `./scripts/destroy.ps1`.
 
-## Monitoring
+## Monitoring (CloudWatch)
 
-- **CloudWatch dashboard** `cloudnex-baggage-ops` (link in the stack output `OpsDashboardUrl`): events processed, alerts raised, engine latency, API requests/errors/latency, Lambda errors and throttles.
-- **Alarms** (sent to the ops email): API Lambda errors, background Lambda errors, API 5xx, API p95 latency over 2 s for 3 minutes, throttles.
-- Custom metrics are written as CloudWatch EMF in the `CloudNex/Baggage` namespace.
+CloudWatch keeps only what matters:
+- **Metrics** (Embedded Metric Format, namespace `CloudNex/Baggage`): `EventsProcessed`, `AlertsRaised`, `CriticalAlerts`, `EngineLatencyMs`, plus the standard Lambda and API Gateway metrics.
+- **Logs:** every function writes JSON to one log group, `/cloudnex/cloudnex-baggage`, kept for 7 days. Lambda's START/END/REPORT lines are dropped (`SystemLogLevel=WARN`). The app writes only one `WARN` line per critical/high alert and `ERROR` lines for real failures.
+- **Alarms** (emailed to the ops address): API errors, background Lambda errors, API 5xx, API p95 latency over 2 s for 3 minutes, throttles.
+
+Where to see it:
+- **In the app:** the **AWS CloudWatch** panel shows the last hour's key metrics, every alarm's state, Lambda health and the latest important log lines. The API Lambda reads them straight from CloudWatch (read-only IAM, refreshed every 30 s) at `GET /api/cloudwatch`.
+- **In AWS:** the `cloudnex-baggage-ops` dashboard (stack output `OpsDashboardUrl`) has the same metrics plus an "Important events" log table. Stack outputs `AlarmsUrl`, `AppLogGroupName` and `LiveCloudWatchJson` link the rest.
+- **In GitHub:** each `deploy-aws` run's summary prints the CloudWatch figures and the stack outputs.
 
 ## API
 
@@ -146,6 +152,7 @@ Reads are public. Writes need a key in a header:
 | Method | Path | Key | Purpose |
 |---|---|---|---|
 | GET | `/api/health` · `/api/layout` · `/api/dashboard` | — | Status, airport layout, and summary/flights/bags/alerts in one call |
+| GET | `/api/cloudwatch` | — | Live CloudWatch metrics, alarm states and important log lines |
 | GET | `/api/bags/{tag}` · `/api/alerts?limit=` | — | One bag with its route; recent alerts |
 | POST | `/api/events` | ingest | `BAG_CHECKED`, `SCAN`, `BOARDED`, `FLIGHT_CLOSE` (one event or a list of up to 500) |
 | POST | `/api/alerts/{id}/resolve` | admin | Mark an alert handled |
@@ -166,10 +173,10 @@ curl -X POST $API/api/events \
 ## Tests
 
 ```
-cd backend && python -m pytest -q          # 39 tests
-python scripts/e2e_dom_check.py --url http://localhost:5173   # 59 browser checks
+cd backend && python -m pytest -q          # 43 tests
+python scripts/e2e_dom_check.py --url http://localhost:5173   # 61 browser checks locally, 69 on AWS
 ```
 
-- **Backend (39):** rules engine (every alert type, replays, out-of-order reads, gate-close idempotency, write conflicts), API auth on every write route, payload validation, simulator start/stop/auto-stop and locking, and AWS paths on moto (Secrets Manager, Kinesis → stream Lambda → DynamoDB).
-- **Browser (59, Playwright):** every panel and map element, view-only mode, unlock, live simulation, each injected anomaly and its alert, filters, resolve, gate close and reconciliation, phone layout, and no console errors.
+- **Backend (43):** rules engine (every alert type, replays, out-of-order reads, gate-close idempotency, write conflicts), API auth on every write route, payload validation, simulator start/stop/auto-stop and locking, and AWS paths on moto (Secrets Manager, Kinesis → stream Lambda → DynamoDB, CloudWatch metrics/alarms/logs read-back, and that only metrics and WARN/ERROR lines are logged).
+- **Browser (Playwright):** every panel and map element, the CloudWatch panel (live tiles, alarms, Lambda rows, alert lines arriving in the log), view-only mode, unlock, live simulation, each injected anomaly and its alert, filters, resolve, gate close and reconciliation, phone layout, and no console errors.
 - CI (`ci`) runs both on every push; `e2e-live` runs the browser checks against the deployed site; `loadtest` measures throughput on demand.
