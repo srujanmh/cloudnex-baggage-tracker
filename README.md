@@ -96,6 +96,18 @@ Pass them with:
 sam deploy --parameter-overrides DeployInVpc=true DRRegion=ap-south-2
 ```
 
+**New AWS account still under verification?** CloudShell and CloudFront are blocked until AWS verifies the account. Lambda, DynamoDB, Kinesis and API Gateway usually work before that. Deploy only the backend:
+
+```powershell
+./scripts/deploy.ps1 -NoCdn
+```
+
+Then host the dashboard on Vercel:
+1. Import the repo.
+2. Set **Root Directory** to `frontend`.
+3. Add the env var `VITE_API_URL` set to the printed API URL.
+4. Deploy.
+
 Tear down: `./scripts/destroy.ps1`
 
 ## API

@@ -15,6 +15,11 @@ Parameters:
     Type: String
     Default: ""
     Description: Optional DR region for a DynamoDB global table replica (e.g. ap-south-2, must be enabled in your account).
+  EnableCdn:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+    Description: Host the dashboard on S3 + CloudFront. Set false for new accounts still under verification (host the dashboard on Vercel instead).
   DeployInVpc:
     Type: String
     AllowedValues: ["true", "false"]
@@ -26,6 +31,7 @@ Conditions:
   HasDR: !Not [!Equals [!Ref DRRegion, ""]]
   NoDR: !Equals [!Ref DRRegion, ""]
   UseVpc: !Equals [!Ref DeployInVpc, "true"]
+  UseCdn: !Equals [!Ref EnableCdn, "true"]
 
 Globals:
   Function:
@@ -182,6 +188,7 @@ Resources:
   # ---------- Dashboard hosting (private S3 + CloudFront OAC) ----------
   DashboardBucket:
     Type: AWS::S3::Bucket
+    Condition: UseCdn
     Properties:
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
@@ -194,6 +201,7 @@ Resources:
 
   DashboardOAC:
     Type: AWS::CloudFront::OriginAccessControl
+    Condition: UseCdn
     Properties:
       OriginAccessControlConfig:
         Name: !Sub "${AWS::StackName}-oac"
@@ -203,6 +211,7 @@ Resources:
 
   DashboardCDN:
     Type: AWS::CloudFront::Distribution
+    Condition: UseCdn
     Properties:
       DistributionConfig:
         Enabled: true
@@ -222,6 +231,7 @@ Resources:
 
   DashboardBucketPolicy:
     Type: AWS::S3::BucketPolicy
+    Condition: UseCdn
     Properties:
       Bucket: !Ref DashboardBucket
       PolicyDocument:
@@ -330,11 +340,14 @@ Outputs:
     Description: Base URL of the API (use as VITE_API_URL)
     Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
   DashboardUrl:
+    Condition: UseCdn
     Description: Ops dashboard
     Value: !Sub "https://${DashboardCDN.DomainName}"
   DashboardBucketName:
+    Condition: UseCdn
     Value: !Ref DashboardBucket
   DistributionId:
+    Condition: UseCdn
     Value: !Ref DashboardCDN
   StreamName:
     Value: !Ref EventStream
