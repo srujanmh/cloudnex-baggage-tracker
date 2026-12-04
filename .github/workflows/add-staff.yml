@@ -1,11 +1,19 @@
 name: add-staff
-# Invite an airport staff member: Cognito emails them a temporary password,
-# and they choose their own the first time they sign in on the dashboard.
+# Invite a person: Cognito emails them a temporary password, and they choose
+# their own the first time they sign in on the dashboard. Role "staff" also
+# adds them to the staff group; "passenger" gives a normal passenger account
+# (passengers can also simply sign up on the site).
 on:
   workflow_dispatch:
     inputs:
       email: { description: "Staff member's email", required: true }
       name: { description: "Their name", required: true }
+      role:
+        description: "staff or passenger"
+        required: true
+        default: staff
+        type: choice
+        options: [staff, passenger]
 
 permissions:
   id-token: write
@@ -24,18 +32,23 @@ jobs:
         with:
           role-to-assume: ${{ env.ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
-      - name: Create (or re-invite) the staff account
+      - name: Create (or re-invite) the account
         env:
           EMAIL: ${{ inputs.email }}
           NAME: ${{ inputs.name }}
+          ROLE: ${{ inputs.role }}
         run: |
           POOL=$(aws cloudformation describe-stacks --stack-name $STACK --query "Stacks[0].Outputs[?OutputKey=='UserPoolId'].OutputValue" --output text)
           if aws cognito-idp admin-get-user --user-pool-id $POOL --username "$EMAIL" >/dev/null 2>&1; then
-            echo "Account exists; adding it to staff"
+            echo "Account already exists"
           else
             aws cognito-idp admin-create-user --user-pool-id $POOL --username "$EMAIL" --desired-delivery-mediums EMAIL \
               --user-attributes Name=email,Value="$EMAIL" Name=email_verified,Value=true Name=name,Value="$NAME" >/dev/null
           fi
-          aws cognito-idp admin-add-user-to-group --user-pool-id $POOL --username "$EMAIL" --group-name staff
-          echo "### Staff account ready: $EMAIL" >> $GITHUB_STEP_SUMMARY
+          if [ "$ROLE" = "staff" ]; then
+            aws cognito-idp admin-add-user-to-group --user-pool-id $POOL --username "$EMAIL" --group-name staff
+          else
+            aws cognito-idp admin-remove-user-from-group --user-pool-id $POOL --username "$EMAIL" --group-name staff 2>/dev/null || true
+          fi
+          echo "### ${ROLE^} account ready: $EMAIL" >> $GITHUB_STEP_SUMMARY
           echo "If the account is new, a temporary password has been emailed by Cognito; it must be changed at first sign-in." >> $GITHUB_STEP_SUMMARY

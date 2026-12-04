@@ -12,7 +12,7 @@
 | Live CloudWatch figures as JSON | https://vvn6akr49d.execute-api.ap-south-1.amazonaws.com/api/cloudwatch |
 | Repository | https://github.com/srujanmh/cloudnex-baggage-tracker |
 | Deploys, tests and audits | https://github.com/srujanmh/cloudnex-baggage-tracker/actions |
-| Add a staff account | Actions → **add-staff** → Run workflow (email + name); Cognito emails a temporary password |
+| Add a staff or passenger account | Actions → **add-staff** → Run workflow (email, name, role); Cognito emails a temporary password |
 | Admin key / ingest key | AWS Secrets Manager → `cloudnex-baggage/admin-key` · `cloudnex-baggage/ingest-key` → *Retrieve secret value* |
 
 Region: **ap-south-1 (Mumbai)** · Stack: **`cloudnex-baggage`** · GitHub Actions deploys every push to `main`, signing in to AWS through an OIDC role, so no access keys are stored.
