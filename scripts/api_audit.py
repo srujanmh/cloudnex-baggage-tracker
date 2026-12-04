@@ -105,6 +105,14 @@ def main():
     c, b = req("/api/cloudwatch")
     check("GET /api/cloudwatch connected, no permission problems", c == 200 and (a.expect_mode != "aws" or b.get("connected")) and not b.get("problems"),
           b.get("problems") if isinstance(b, dict) else b)
+    c, b = req("/api/config")
+    check("GET /api/config: Cognito sign-in + WebSocket", c == 200 and (a.expect_mode != "aws" or (b.get("cognito") and str(b.get("wsUrl")).startswith("wss://"))), b)
+    check("GET /api/me without sign-in -> 401", req("/api/me")[0] == 401)
+    check("GET /api/me with a forged token -> 401", req("/api/me", headers={"Authorization": "Bearer eyJhbGciOiJub25lIn0.e30."})[0] == 401)
+    check("POST /api/me/trip without sign-in -> 401", req("/api/me/trip", "POST", {"flight_id": fid})[0] == 401)
+    check("staff route with a forged token -> 401", req("/api/sim/step", "POST", headers={"Authorization": "Bearer x.y.z"})[0] == 401)
+    pub = req("/api/dashboard")[1]["bags"]
+    check("public board hides surnames", all((x.get("passenger_name") or ".").endswith(".") for x in pub), [x.get("passenger_name") for x in pub[:3]])
     check("GET /api/bags/{unknown} -> 404", req("/api/bags/NOPE123")[0] == 404)
     check("GET /api/alerts?limit=0 -> 422", req("/api/alerts?limit=0")[0] == 422)
     check("GET /api/alerts?limit=201 -> 422", req("/api/alerts?limit=201")[0] == 422)
@@ -230,14 +238,14 @@ def main():
     # ---------- CORS ----------
     r = urllib.request.Request(base + "/api/events", method="OPTIONS", headers={
         "Origin": "https://example.com", "Access-Control-Request-Method": "POST",
-        "Access-Control-Request-Headers": "content-type,x-api-key"})
+        "Access-Control-Request-Headers": "content-type,x-api-key,authorization"})
     try:
         with urllib.request.urlopen(r, timeout=15) as resp:
             ch = {k.lower(): v for k, v in resp.headers.items()}
             cc = resp.status
     except urllib.error.HTTPError as e:
         ch, cc = {k.lower(): v for k, v in e.headers.items()}, e.code
-    check("CORS preflight allows the key headers", cc in (200, 204) and "x-api-key" in ch.get("access-control-allow-headers", "").lower(),
+    check("CORS preflight allows the key + sign-in headers", cc in (200, 204) and all(h in ch.get("access-control-allow-headers", "").lower() for h in ("x-api-key", "authorization")),
           ch.get("access-control-allow-headers"))
 
     # ---------- Leave a fresh running day ----------

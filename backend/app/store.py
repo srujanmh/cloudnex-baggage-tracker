@@ -6,6 +6,8 @@ DynamoDB layout (table TABLE_NAME, keys pk/sk, TTL attribute expires_at):
   PAX#<id>         META   passenger record
   ALERT            <ts>#<id>  alert           (newest first via ScanIndexForward=False)
   SIM#<key>        META   simulator state and the simulator lock
+  CUST#<sub>       META   customer profile: linked passengers, email-alert choice (kept across resets)
+  CONN#<id>        META   open WebSocket connection (gsi1: CONN / <id>; kept across resets, 2 h TTL)
 
 Bags and simulator state carry a version number "_v". Writes are conditional on
 the version that was read; a lost race raises ConflictError so the caller can
@@ -39,6 +41,7 @@ def _versioned_put(current, obj):
 class MemoryStore:
     def __init__(self):
         self._lock = threading.RLock()
+        self.customers, self.conns = {}, {}
         self.reset()
 
     def reset(self):
@@ -121,6 +124,26 @@ class MemoryStore:
             if cur and cur["owner"] == owner:
                 del self.sim[f"lock:{name}"]
 
+    def get_customer(self, sub):
+        with self._lock:
+            return copy.deepcopy(self.customers.get(sub))
+
+    def put_customer(self, c):
+        with self._lock:
+            self.customers[c["sub"]] = copy.deepcopy(c)
+
+    def put_connection(self, c):
+        with self._lock:
+            self.conns[c["conn_id"]] = copy.deepcopy(c)
+
+    def delete_connection(self, conn_id):
+        with self._lock:
+            self.conns.pop(conn_id, None)
+
+    def list_connections(self):
+        with self._lock:
+            return [copy.deepcopy(c) for c in self.conns.values()]
+
 
 def _clean(o):
     """DynamoDB returns Decimals; turn them back into int/float and drop key attributes."""
@@ -182,7 +205,8 @@ class DynamoStore:
         items = self._scan(ProjectionExpression="pk, sk")
         with self.t.batch_writer() as w:
             for i in items:
-                w.delete_item(Key={"pk": i["pk"], "sk": i["sk"]})
+                if not i["pk"].startswith(("CUST#", "CONN#")):  # accounts and live connections survive a new day
+                    w.delete_item(Key={"pk": i["pk"], "sk": i["sk"]})
 
     def get_bag(self, tag):
         return self._get(f"BAG#{tag}")
@@ -262,6 +286,29 @@ class DynamoStore:
                                ConditionExpression=self.Attr("owner").eq(owner))
         except self.t.meta.client.exceptions.ConditionalCheckFailedException:
             pass
+
+    def get_customer(self, sub):
+        return self._get(f"CUST#{sub}")
+
+    def put_customer(self, c):
+        # no TTL: an account's links and email choice last until the account is removed
+        self.t.put_item(Item=_dyn({**c, "pk": f"CUST#{c['sub']}", "sk": "META"}))
+
+    def put_connection(self, c):
+        self.t.put_item(Item=_dyn({**c, "pk": f"CONN#{c['conn_id']}", "sk": "META", "gsi1pk": "CONN",
+                                   "gsi1sk": c["conn_id"], "expires_at": int(time.time()) + 2 * 3600}))
+
+    def delete_connection(self, conn_id):
+        self.t.delete_item(Key={"pk": f"CONN#{conn_id}", "sk": "META"})
+
+    def list_connections(self):
+        out, kw = [], {"IndexName": "gsi1", "KeyConditionExpression": self.Key("gsi1pk").eq("CONN")}
+        while True:
+            r = self.t.query(**kw)
+            out += [_clean(i) for i in r["Items"]]
+            if "LastEvaluatedKey" not in r:
+                return out
+            kw["ExclusiveStartKey"] = r["LastEvaluatedKey"]
 
 
 _store = None

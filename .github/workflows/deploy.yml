@@ -16,7 +16,7 @@ env:
   STACK: cloudnex-baggage
   ROLE_ARN: arn:aws:iam::359428598892:role/cloudnex-github-deploy
   # Switches kept as repository variables (Settings -> Secrets and variables -> Actions -> Variables)
-  USE_KINESIS: ${{ vars.USE_KINESIS || 'false' }}
+  USE_KINESIS: ${{ vars.USE_KINESIS || 'true' }}
   ENABLE_CDN: ${{ vars.ENABLE_CDN || 'false' }}
 
 jobs:
@@ -42,7 +42,7 @@ jobs:
         run: |
           mkdir -p .build/lambda
           pip install -r backend/requirements.txt --target .build/lambda \
-            --platform manylinux2014_aarch64 --implementation cp --python-version 3.12 --only-binary=:all: --quiet
+            --platform manylinux2014_aarch64 --platform manylinux_2_28_aarch64 --implementation cp --python-version 3.12 --only-binary=:all: --quiet
           cp -r backend/app .build/lambda/
           cp -r frontend/dist .build/lambda/static
           sed 's#CodeUri: backend/#CodeUri: lambda/#' template.yaml > .build/template.yaml
@@ -76,6 +76,8 @@ jobs:
           ADMIN=$(aws secretsmanager get-secret-value --secret-id $STACK/admin-key --region $AWS_REGION --query SecretString --output text)
           echo "::add-mask::$ADMIN"
           curl -sf "$URL/api/health"; echo
+          curl -sf "$URL/api/config" | python3 -c "import json,sys; c=json.load(sys.stdin); assert c['cognito'] and c['wsUrl'].startswith('wss://'), c; print('sign-in + live push configured')"
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$URL/api/me")" = "401"   # passenger data needs a sign-in
           curl -sf "$URL/" | grep -q 'id="root"'
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/sim/reset")" = "401"   # locked without a key
           curl -sf -X POST -H "X-Admin-Key: $ADMIN" "$URL/api/sim/reset" > /dev/null

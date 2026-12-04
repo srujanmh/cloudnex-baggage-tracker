@@ -50,3 +50,16 @@ def sim_handler(event, context):
     from . import simulator
     seconds = max(0, context.get_remaining_time_in_millis() / 1000 - 5) if context else 50
     return simulator.run_for(seconds)
+
+
+def ws_handler(event, context):
+    """API Gateway WebSocket: $connect (checks the sign-in), $disconnect, $default."""
+    from .push import ws_route
+    return ws_route(event)
+
+
+def push_handler(event, context):
+    """DynamoDB stream (bag changes, new alerts) -> WebSocket push + customer emails."""
+    from .push import stream_batch
+    stream_batch(event.get("Records", []))
+    return {"ok": True}

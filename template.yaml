@@ -62,6 +62,9 @@ Globals:
         INGEST_KEY_SECRET_ARN: !Ref IngestKeySecret
         STACK_NAME: !Ref AWS::StackName
         LOG_GROUP: !Ref AppLogGroup
+        COGNITO_POOL_ID: !Ref UserPool
+        COGNITO_CLIENT_ID: !Ref UserPoolClient
+        COGNITO_REGION: !Ref AWS::Region
     VpcConfig: !If
       - UseVpc
       - SecurityGroupIds: [!Ref LambdaSecurityGroup]
@@ -102,6 +105,7 @@ Resources:
       SSESpecification: { SSEEnabled: true }
       TimeToLiveSpecification: { AttributeName: expires_at, Enabled: true }
       DeletionProtectionEnabled: true   # nobody (or no injected failure) can delete the data by accident
+      StreamSpecification: { StreamViewType: NEW_AND_OLD_IMAGES }   # feeds the real-time push Lambda
 
   GlobalBaggageTable:
     Type: AWS::DynamoDB::GlobalTable
@@ -177,6 +181,109 @@ Resources:
       Protocol: email
       Endpoint: !Ref AlertEmail
 
+  # ---------- Sign-in: staff and customers (Amazon Cognito) ----------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "${AWS::StackName}-users"
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      AccountRecoverySetting:
+        RecoveryMechanisms: [{ Name: verified_email, Priority: 1 }]
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: false          # customers sign themselves up; staff are invited
+        InviteMessageTemplate:
+          EmailSubject: Your CloudNex baggage tracker staff account
+          EmailMessage: "You have been added as staff on the CloudNex baggage tracker. Sign in with {username} and this temporary password, then choose your own: {####}"
+      VerificationMessageTemplate:
+        DefaultEmailOption: CONFIRM_WITH_CODE
+        EmailSubject: Your CloudNex baggage tracker code
+        EmailMessage: "Your verification code is {####}"
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireUppercase: false
+          RequireSymbols: false
+          TemporaryPasswordValidityDays: 7
+      UserAttributeUpdateSettings: { AttributesRequireVerificationBeforeUpdate: [email] }
+      DeletionProtection: INACTIVE
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: dashboard
+      GenerateSecret: false                      # a browser app cannot keep a secret
+      ExplicitAuthFlows: [ALLOW_USER_PASSWORD_AUTH, ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      IdTokenValidity: 60
+      AccessTokenValidity: 60
+      RefreshTokenValidity: 30
+      TokenValidityUnits: { IdToken: minutes, AccessToken: minutes, RefreshToken: days }
+      ReadAttributes: [email, email_verified, name]
+      WriteAttributes: [email, name]
+
+  StaffGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      UserPoolId: !Ref UserPool
+      GroupName: staff
+      Description: Airport operations staff (full dashboard controls)
+
+  # ---------- Customer email alerts (one topic, filtered per customer) ----------
+  CustomerTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Your bag
+      KmsMasterKeyId: alias/aws/sns
+
+  # ---------- Live updates: WebSocket API ----------
+  LiveApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub "${AWS::StackName}-live"
+      ProtocolType: WEBSOCKET
+      RouteSelectionExpression: "$request.body.action"
+
+  LiveIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref LiveApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${WsFunction.Arn}/invocations"
+
+  LiveConnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: { ApiId: !Ref LiveApi, RouteKey: $connect, AuthorizationType: NONE, Target: !Sub "integrations/${LiveIntegration}" }
+
+  LiveDisconnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: { ApiId: !Ref LiveApi, RouteKey: $disconnect, Target: !Sub "integrations/${LiveIntegration}" }
+
+  LiveDefaultRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties: { ApiId: !Ref LiveApi, RouteKey: $default, Target: !Sub "integrations/${LiveIntegration}" }
+
+  LiveStage:
+    Type: AWS::ApiGatewayV2::Stage
+    DependsOn: [LiveConnectRoute, LiveDisconnectRoute, LiveDefaultRoute]
+    Properties:
+      ApiId: !Ref LiveApi
+      StageName: live
+      AutoDeploy: true
+      DefaultRouteSettings: { ThrottlingBurstLimit: 100, ThrottlingRateLimit: 50 }
+
+  LiveInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref WsFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${LiveApi}/*"
+
   # ---------- Logs: one group, short retention ----------
   AppLogGroup:
     Type: AWS::Logs::LogGroup
@@ -194,7 +301,7 @@ Resources:
       CorsConfiguration:
         AllowOrigins: ["*"]
         AllowMethods: ["GET", "POST", "OPTIONS"]
-        AllowHeaders: ["content-type", "x-admin-key", "x-api-key"]
+        AllowHeaders: ["content-type", "x-admin-key", "x-api-key", "authorization"]
 
   ApiFunction:
     Type: AWS::Serverless::Function
@@ -206,8 +313,15 @@ Resources:
           SIM_FUNCTION_NAME: !Ref SimFunction
           SWEEP_FUNCTION_NAME: !Ref SweepFunction
           STREAM_FUNCTION_NAME: !If [HasKinesis, !Ref StreamProcessorFunction, ""]
+          PUSH_FUNCTION_NAME: !Ref PushFunction
+          WS_FUNCTION_NAME: !Ref WsFunction
+          WS_URL: !Sub "wss://${LiveApi}.execute-api.${AWS::Region}.amazonaws.com/live"
+          CUSTOMER_TOPIC_ARN: !Ref CustomerTopic
       Policies:
         - Statement:
+            - Effect: Allow             # customers switch their own email alerts on/off
+              Action: [sns:Subscribe, sns:Unsubscribe, sns:GetSubscriptionAttributes]
+              Resource: [!Ref CustomerTopic, !Sub "${CustomerTopic}:*"]
             - Effect: Allow             # read-only: the dashboard's live CloudWatch panel
               Action: [cloudwatch:GetMetricData, cloudwatch:DescribeAlarms]
               Resource: "*"
@@ -287,6 +401,48 @@ Resources:
           Type: Schedule
           Properties: { Schedule: rate(1 minute) }
 
+  WsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: app.handlers.ws_handler
+      Description: WebSocket connect/disconnect - checks the sign-in and records the connection
+      MemorySize: 256
+      Timeout: 10
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !If [HasDR, !Ref GlobalBaggageTable, !Ref BaggageTable] }
+
+  PushFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: app.handlers.push_handler
+      Description: Pushes bag changes and new alerts to browsers within a second; emails customers
+      MemorySize: 256
+      Timeout: 30
+      Environment:
+        Variables:
+          WS_ENDPOINT: !Sub "https://${LiveApi}.execute-api.${AWS::Region}.amazonaws.com/live"
+          CUSTOMER_TOPIC_ARN: !Ref CustomerTopic
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !If [HasDR, !Ref GlobalBaggageTable, !Ref BaggageTable] }
+        - SNSPublishMessagePolicy: { TopicName: !GetAtt CustomerTopic.TopicName }
+        - Statement:
+            - Effect: Allow
+              Action: execute-api:ManageConnections
+              Resource: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${LiveApi}/live/POST/@connections/*"
+      Events:
+        TableChanges:
+          Type: DynamoDB
+          Properties:
+            Stream: !If [HasDR, !GetAtt GlobalBaggageTable.StreamArn, !GetAtt BaggageTable.StreamArn]
+            StartingPosition: LATEST
+            BatchSize: 100
+            MaximumBatchingWindowInSeconds: 1
+            MaximumRetryAttempts: 2
+            BisectBatchOnFunctionError: true
+            FilterCriteria:                 # only bag changes and new alerts wake it up
+              Filters:
+                - Pattern: '{"dynamodb": {"Keys": {"pk": {"S": [{"prefix": "BAG#"}, "ALERT"]}}}}'
+
   StreamDeadLetterQueue:
     Type: AWS::SQS::Queue
     Condition: HasKinesis
@@ -314,11 +470,23 @@ Resources:
   BackgroundErrorsAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmDescription: The simulator or sweep Lambda raised errors
+      AlarmDescription: The simulator, sweep, live-push or WebSocket Lambda raised errors
       Metrics:
         - Id: total
-          Expression: sim + sweep
+          Expression: sim + sweep + push + ws
           ReturnData: true
+        - Id: push
+          ReturnData: false
+          MetricStat:
+            Metric: { Namespace: AWS/Lambda, MetricName: Errors, Dimensions: [{ Name: FunctionName, Value: !Ref PushFunction }] }
+            Period: 300
+            Stat: Sum
+        - Id: ws
+          ReturnData: false
+          MetricStat:
+            Metric: { Namespace: AWS/Lambda, MetricName: Errors, Dimensions: [{ Name: FunctionName, Value: !Ref WsFunction }] }
+            Period: 300
+            Stat: Sum
         - Id: sim
           ReturnData: false
           MetricStat:
@@ -395,7 +563,7 @@ Resources:
            {"type":"metric","x":0,"y":2,"width":8,"height":6,"properties":{"title":"API requests and errors","region":"${AWS::Region}","stat":"Sum","period":60,"metrics":[["AWS/ApiGateway","Count","ApiId","${HttpApi}"],[".","4xx",".","."],[".","5xx",".","."]]}},
            {"type":"metric","x":8,"y":2,"width":8,"height":6,"properties":{"title":"API latency (ms)","region":"${AWS::Region}","period":60,"metrics":[["AWS/ApiGateway","Latency","ApiId","${HttpApi}",{"stat":"p50"}],["...",{"stat":"p95"}],["...",{"stat":"p99"}]]}},
            {"type":"metric","x":16,"y":2,"width":8,"height":6,"properties":{"title":"Engine: events, alerts, latency per event (ms)","region":"${AWS::Region}","period":60,"metrics":[["CloudNex/Baggage","EventsProcessed",{"stat":"Sum"}],[".","AlertsRaised",{"stat":"Sum"}],[".","CriticalAlerts",{"stat":"Sum"}],[".","EngineLatencyMs",{"stat":"p95","yAxis":"right"}]]}},
-           {"type":"metric","x":0,"y":8,"width":8,"height":6,"properties":{"title":"Lambda errors and throttles","region":"${AWS::Region}","stat":"Sum","period":60,"metrics":[["AWS/Lambda","Errors","FunctionName","${ApiFunction}"],["...","${SimFunction}"],["...","${SweepFunction}"],[".","Throttles",".","${ApiFunction}"]]}},
+           {"type":"metric","x":0,"y":8,"width":8,"height":6,"properties":{"title":"Lambda errors and throttles","region":"${AWS::Region}","stat":"Sum","period":60,"metrics":[["AWS/Lambda","Errors","FunctionName","${ApiFunction}"],["...","${SimFunction}"],["...","${SweepFunction}"],["...","${PushFunction}"],["...","${WsFunction}"],[".","Throttles",".","${ApiFunction}"]]}},
            {"type":"metric","x":8,"y":8,"width":8,"height":6,"properties":{"title":"Lambda duration p95 (ms)","region":"${AWS::Region}","stat":"p95","period":60,"metrics":[["AWS/Lambda","Duration","FunctionName","${ApiFunction}"],["...","${SweepFunction}"]]}},
            {"type":"metric","x":16,"y":8,"width":8,"height":6,"properties":{"title":"DynamoDB load","region":"${AWS::Region}","stat":"Sum","period":60,"metrics":[["AWS/DynamoDB","ConsumedWriteCapacityUnits","TableName","${Table}"],[".","ConsumedReadCapacityUnits",".","."],[".","ThrottledRequests",".","."]]}},
            {"type":"log","x":0,"y":17,"width":24,"height":7,"properties":{"title":"Important events (critical/high alerts and errors)","region":"${AWS::Region}","view":"table","query":"SOURCE '${AppLogGroup}' | fields @timestamp, level, fn, msg, type, severity, tag, flight, error | filter level in ['WARN','ERROR'] | sort @timestamp desc | limit 50"}},
@@ -553,6 +721,28 @@ Resources:
       SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
       SecurityGroupIds: [!Ref EndpointSecurityGroup]
 
+  ExecuteApiEndpoint:               # pushing to WebSocket connections from inside the VPC
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseVpc
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.execute-api"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+
+  CognitoEndpoint:                  # reading the user pool's signing keys from inside the VPC
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseVpc
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.cognito-idp"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+
   MonitoringEndpoint:               # CloudWatch metrics + alarms for the live panel
     Type: AWS::EC2::VPCEndpoint
     Condition: UseVpc
@@ -607,6 +797,18 @@ Outputs:
   OpsDashboardUrl:
     Description: CloudWatch operations dashboard
     Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/${AWS::StackName}-ops"
+  UserPoolId:
+    Description: Cognito user pool for staff and customer sign-in
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Description: Cognito app client the dashboard signs in with
+    Value: !Ref UserPoolClient
+  LiveWebSocketUrl:
+    Description: WebSocket for real-time updates (add ?token=<Cognito ID token> when signed in)
+    Value: !Sub "wss://${LiveApi}.execute-api.${AWS::Region}.amazonaws.com/live"
+  CustomerTopicArn:
+    Description: SNS topic for customer email alerts (one filtered subscription per customer)
+    Value: !Ref CustomerTopic
   LiveCloudWatchJson:
     Description: The same CloudWatch figures the dashboard panel shows (metrics, alarms, important logs)
     Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/api/cloudwatch"

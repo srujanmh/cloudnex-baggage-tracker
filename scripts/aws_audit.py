@@ -70,7 +70,7 @@ def main():
 
     # ---------- Lambda ----------
     log_group = outputs.get("AppLogGroupName", f"/cloudnex/{a.stack}")
-    fns = {k: phys(k) for k in ("ApiFunction", "SweepFunction", "SimFunction", "StreamProcessorFunction") if phys(k)}
+    fns = {k: phys(k) for k in ("ApiFunction", "SweepFunction", "SimFunction", "StreamProcessorFunction", "PushFunction", "WsFunction") if phys(k)}
     for logical, name in fns.items():
         c = lam.get_function_configuration(FunctionName=name)
         area = f"Lambda {logical.replace('Function', '')}"
@@ -160,6 +160,27 @@ def main():
     drs = stages[0].get("DefaultRouteSettings", {}) if stages else {}
     ok("API Gateway", "throttling set (100 rps, burst 200)",
        drs.get("ThrottlingRateLimit") == 100 and drs.get("ThrottlingBurstLimit") == 200, drs)
+
+    # ---------- Sign-in and live updates ----------
+    idp = s.client("cognito-idp")
+    pool = idp.describe_user_pool(UserPoolId=phys("UserPool"))["UserPool"]
+    ok("Sign-in", "Cognito user pool: email sign-in, verified email, 8+ char passwords",
+       pool.get("UsernameAttributes") == ["email"] and "email" in pool.get("AutoVerifiedAttributes", [])
+       and pool["Policies"]["PasswordPolicy"]["MinimumLength"] >= 8)
+    groups = [g["GroupName"] for g in idp.list_groups(UserPoolId=phys("UserPool"))["Groups"]]
+    ok("Sign-in", "staff group exists", "staff" in groups, groups)
+    client = idp.describe_user_pool_client(UserPoolId=phys("UserPool"), ClientId=phys("UserPoolClient"))["UserPoolClient"]
+    ok("Sign-in", "browser client has no secret, token revocation on", not client.get("ClientSecret")
+       and client.get("EnableTokenRevocation"))
+    staff_users = idp.list_users_in_group(UserPoolId=phys("UserPool"), GroupName="staff").get("Users", [])
+    ok("Sign-in", "at least one staff account", bool(staff_users), f"{len(staff_users)} staff", warn=True)
+    stage = apigw.get_stages(ApiId=phys("LiveApi"))["Items"]
+    ok("Live updates", "WebSocket API deployed (stage live)", any(x["StageName"] == "live" for x in stage))
+    maps = lam.list_event_source_mappings(FunctionName=phys("PushFunction"))["EventSourceMappings"]
+    ok("Live updates", "push Lambda reads the table's change stream", any(m["State"] == "Enabled" for m in maps),
+       ", ".join(m["State"] for m in maps))
+    attrs = sns.get_topic_attributes(TopicArn=phys("CustomerTopic"))["Attributes"]
+    ok("Live updates", "customer email topic encrypted (KMS)", bool(attrs.get("KmsMasterKeyId")))
 
     # ---------- GitHub deploy role ----------
     try:

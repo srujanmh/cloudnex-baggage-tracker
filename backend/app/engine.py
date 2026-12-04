@@ -223,7 +223,7 @@ def _flight_close(e, store):
         tally[outcome] = tally.get(outcome, 0) + 1
         if outcome == "OFFLOADED":
             alerts.append(_alert("UNACCOMPANIED_BAG", "critical", ts,
-                                 f"Bag {bag['tag_id']} loaded but passenger {bag['passenger_name'] or bag['passenger_id']} did not board",
+                                 f"Bag {bag['tag_id']} loaded but passenger {bag['passenger_id']} did not board",
                                  f"Locate in hold of {fid} (last scan {bag['location']}) and offload before pushback",
                                  bag["tag_id"], fid))
         elif outcome == "LEFT_BEHIND":

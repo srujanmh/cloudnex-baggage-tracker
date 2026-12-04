@@ -39,11 +39,38 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p shots && python scripts/e2e_dom_check.py --url "$API" --admin-key "$ADMIN" --screens shots | tee e2e.txt
+      - name: Create two throwaway test accounts (staff + passenger)
+        run: |
+          POOL=$(aws cloudformation describe-stacks --stack-name $STACK --query "Stacks[0].Outputs[?OutputKey=='UserPoolId'].OutputValue" --output text)
+          RUN=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}
+          for who in staff cust; do
+            EMAIL="e2e-$who-$RUN@example.com"; PASS="E2e$(openssl rand -hex 12)a1"
+            echo "::add-mask::$PASS"
+            aws cognito-idp admin-create-user --user-pool-id $POOL --username "$EMAIL" --message-action SUPPRESS \
+              --user-attributes Name=email,Value="$EMAIL" Name=email_verified,Value=true Name=name,Value="E2E ${who^} Tester" >/dev/null
+            aws cognito-idp admin-set-user-password --user-pool-id $POOL --username "$EMAIL" --password "$PASS" --permanent
+            echo "${who^^}_EMAIL=$EMAIL" >> $GITHUB_ENV; echo "${who^^}_PASS=$PASS" >> $GITHUB_ENV
+          done
+          aws cognito-idp admin-add-user-to-group --user-pool-id $POOL --username "e2e-staff-$RUN@example.com" --group-name staff
+          echo "POOL=$POOL" >> $GITHUB_ENV
+      - name: Sign-in and real-time push on the live site
+        run: |
+          set -o pipefail
+          python scripts/e2e_signin_live.py --url "$API" --admin-key "$ADMIN" --staff-email "$STAFF_EMAIL" \
+            --staff-password "$STAFF_PASS" --cust-email "$CUST_EMAIL" --cust-password "$CUST_PASS" | tee signin.txt
+      - name: Delete the test accounts
+        if: always()
+        run: |
+          for e in "$STAFF_EMAIL" "$CUST_EMAIL"; do
+            [ -n "$e" ] && aws cognito-idp admin-delete-user --user-pool-id "$POOL" --username "$e" || true
+          done
       - name: Summary
         if: always()
         run: |
           echo '### Live browser check' >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY; cat e2e.txt >> $GITHUB_STEP_SUMMARY || true; echo '```' >> $GITHUB_STEP_SUMMARY
+          echo '### Sign-in and live push' >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY; cat signin.txt >> $GITHUB_STEP_SUMMARY || true; echo '```' >> $GITHUB_STEP_SUMMARY
       - name: Leave a fresh day running for viewers
         if: always()
         run: |

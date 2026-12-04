@@ -70,7 +70,9 @@ def _functions():
     names = {"API": _FN if _FN != "local" else "",
              "Simulator": C.SIM_FUNCTION_NAME,
              "Sweep": os.getenv("SWEEP_FUNCTION_NAME", ""),
-             "Stream": os.getenv("STREAM_FUNCTION_NAME", "")}
+             "Stream": os.getenv("STREAM_FUNCTION_NAME", ""),
+             "Live push": os.getenv("PUSH_FUNCTION_NAME", ""),
+             "WebSocket": os.getenv("WS_FUNCTION_NAME", "")}
     return {k: v for k, v in names.items() if v}
 
 

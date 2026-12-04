@@ -1,6 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ConveyorMap from './ConveyorMap.jsx'
 import CloudWatchPanel from './CloudWatchPanel.jsx'
+import CustomerApp from './CustomerApp.jsx'
+import SignIn from './SignIn.jsx'
+import useLive from './useLive.js'
+import { clearSession, createCognito, isStaff, loadSession } from './cognito.js'
 
 const API = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '')
 const KEY_STORE = 'cloudnex-admin-key'
@@ -12,8 +16,9 @@ function saveKey(k) {
   try { k ? window.localStorage.setItem(KEY_STORE, k) : window.localStorage.removeItem(KEY_STORE) } catch { /* private mode */ }
 }
 
-async function call(path, method = 'GET', key = '') {
+async function call(path, method = 'GET', key = '', token = null) {
   const headers = key ? { 'X-Admin-Key': key } : {}
+  if (token) headers.Authorization = `Bearer ${token}`
   const r = await fetch(`${API}${path}`, { method, headers })
   if (r.status === 401) throw Object.assign(new Error('Admin key needed'), { status: 401 })
   if (!r.ok) throw new Error(`${r.status} ${path}`)
@@ -44,27 +49,55 @@ export default function App() {
   const [key, setKey] = useState(loadKey)
   const [unlocking, setUnlocking] = useState(false)
   const [draft, setDraft] = useState('')
+  const [config, setConfig] = useState(null)
+  const [session, setSession] = useState(loadSession)
   const busy = useRef(false)
   const toastTimer = useRef(null)
+  const sessionRef = useRef(session)
+  sessionRef.current = session
+
+  useEffect(() => { call('/api/config').then(setConfig).catch(() => setConfig({ cognito: null, wsUrl: null })) }, [])
+  const cognito = useMemo(() => (config?.cognito ? createCognito(config.cognito) : null), [config])
+  const staff = isStaff(session)
+
+  // A fresh Cognito ID token (refreshed a minute before it expires), or null when signed out.
+  const getToken = useCallback(async () => {
+    const s = sessionRef.current
+    if (!s || !cognito) return null
+    if (s.exp - Date.now() > 60000) return s.idToken
+    try {
+      const fresh = await cognito.refresh(s)
+      setSession(fresh)
+      return fresh.idToken
+    } catch {
+      clearSession(); setSession(null)
+      return null
+    }
+  }, [cognito, session?.sub]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const refresh = useCallback(async () => {
     if (busy.current) return
     busy.current = true
     try {
-      setData(await call('/api/dashboard'))
+      const token = staff ? await getToken() : null
+      setData(await call('/api/dashboard', 'GET', loadKey(), token))
       setError(null)
     } catch (e) {
       setError(e.message)
     } finally {
       busy.current = false
     }
-  }, [])
+  }, [staff, getToken])
+
+  // Live updates: staff connect with their token, everyone else as a viewer.
+  const live = useLive(config ? config.wsUrl : null, staff ? getToken : null, msg => { if (msg.kind === 'update') refresh() })
 
   useEffect(() => {
     refresh()
-    const id = setInterval(refresh, 2000) // the simulator runs on the server; the page only watches
+    // the simulator runs on the server; the page only watches (pushes make this a slow safety net)
+    const id = setInterval(refresh, live === 'live' ? 8000 : 2000)
     return () => clearInterval(id)
-  }, [refresh])
+  }, [refresh, live])
 
   const say = msg => {
     setToast(msg)
@@ -73,12 +106,12 @@ export default function App() {
   }
 
   const authNeeded = data?.auth
-  const canAct = !authNeeded || !!key
+  const canAct = !authNeeded || !!key || staff
 
   const act = async (path, label) => {
     if (!canAct) { setUnlocking(true); return }
     try {
-      const r = await call(path, 'POST', key)
+      const r = await call(path, 'POST', key, staff ? await getToken() : null)
       say(r.ok === false ? `${label}: ${r.reason}` : `${label} ✓ ${r.tag_id || r.passenger_id || r.flight_id || ''}`)
       refresh()
     } catch (e) {
@@ -100,6 +133,12 @@ export default function App() {
   }
 
   const lock = () => { saveKey(''); setKey(''); say('Controls locked') }
+  const signedIn = s => { setSession(s); setUnlocking(false); say(isStaff(s) ? `Signed in as staff: ${s.email}` : `Welcome, ${s.name}`) }
+  const signOut = useCallback(() => {
+    const s = sessionRef.current
+    setSession(null)
+    if (cognito) cognito.signOut(s); else clearSession()
+  }, [cognito])
 
   const bags = useMemo(() => {
     if (!data) return []
@@ -107,6 +146,10 @@ export default function App() {
     if (filter === 'ATTENTION') return data.bags.filter(b => ['DELAYED', 'MISROUTED', 'OFFLOADED', 'LEFT_BEHIND'].includes(b.status))
     return data.bags.filter(b => b.flight_id === filter)
   }, [data, filter])
+
+  if (session && !staff && config?.cognito) {
+    return <CustomerApp session={session} getToken={getToken} wsUrl={config.wsUrl} onSignOut={signOut} />
+  }
 
   if (!data) {
     return <div className="loading">{error ? `Cannot reach the API (${error}). Is the backend running?` : 'Connecting to baggage telemetry…'}</div>
@@ -129,6 +172,7 @@ export default function App() {
         <div className="controls">
           <span className={`mode ${data.mode}`}>{modeLabel}</span>
           <span className={`dot ${error ? 'bad' : 'ok'}`} title={error || 'Live'} />
+          {live !== 'off' && <span className={`livepill ${live}`} data-testid="live-state" title="Real-time updates over WebSocket">● {live === 'live' ? 'Live push' : live === 'connecting' ? 'Connecting…' : 'Reconnecting…'}</span>}
           <span className={`simstate ${running ? 'on' : ''}`}>
             {running ? `Simulation running · stops in ${countdown(data.sim.stop_at - now)}` : 'Simulation stopped'}
           </span>
@@ -136,16 +180,23 @@ export default function App() {
             ? <button disabled={!canAct} onClick={() => act('/api/sim/stop', 'Stop')}>❚❚ Stop</button>
             : <button className="primary" disabled={!canAct} onClick={() => act('/api/sim/start', 'Start')}>▶ Start simulation</button>}
           <button disabled={!canAct} onClick={() => act('/api/sim/reset', 'Reset')}>↺ Reset day</button>
-          {authNeeded && (key
+          {staff && <>
+            <span className="who">👤 {session.email} · Staff</span>
+            <button className="signout" onClick={signOut}>Sign out</button>
+          </>}
+          {authNeeded && !staff && (key
             ? <button className="lockbtn" onClick={lock} title="Forget the admin key on this browser">🔓 Admin</button>
-            : <button className="lockbtn" onClick={() => setUnlocking(v => !v)}>🔒 View only · Unlock</button>)}
+            : <button className="lockbtn" onClick={() => setUnlocking(v => !v)}>{cognito ? '🔒 View only · Sign in' : '🔒 View only · Unlock'}</button>)}
         </div>
       </header>
 
-      {unlocking && authNeeded && !key && (
+      {unlocking && authNeeded && !key && !staff && cognito && (
+        <SignIn cognito={cognito} onSignedIn={signedIn} onCancel={() => setUnlocking(false)} />
+      )}
+      {unlocking && authNeeded && !key && !staff && (
         <form className="unlock" onSubmit={unlock}>
-          <span>Admin key (AWS Secrets Manager → <code>cloudnex-baggage/admin-key</code>):</span>
-          <input type="password" autoComplete="off" value={draft} onChange={e => setDraft(e.target.value)} placeholder="paste the admin key" autoFocus />
+          <span>{cognito ? 'Or unlock this browser with the admin key' : 'Admin key'} (AWS Secrets Manager → <code>cloudnex-baggage/admin-key</code>):</span>
+          <input type="password" autoComplete="off" value={draft} onChange={e => setDraft(e.target.value)} placeholder="paste the admin key" autoFocus={!cognito} />
           <button type="submit" className="primary">Unlock controls</button>
           <button type="button" onClick={() => setUnlocking(false)}>Cancel</button>
         </form>
@@ -264,7 +315,7 @@ export default function App() {
         {bags.length === 0 && <div className="empty">No bags match this filter.</div>}
       </div>
 
-      <footer>Team Void · GM University · CloudNex 2K26 — RFID readers → API Gateway → Lambda rules engine → DynamoDB → this dashboard · monitored by CloudWatch</footer>
+      <footer>Team Void · GM University · CloudNex 2K26 — RFID readers → API Gateway → Lambda rules engine → DynamoDB → live push (WebSocket) → this dashboard · Cognito sign-in · monitored by CloudWatch</footer>
     </div>
   )
 }

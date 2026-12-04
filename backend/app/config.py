@@ -14,6 +14,14 @@ SIM_FUNCTION_NAME = os.getenv("SIM_FUNCTION_NAME", "")
 STACK_NAME = os.getenv("STACK_NAME", "cloudnex-baggage")
 LOG_GROUP = os.getenv("LOG_GROUP", f"/cloudnex/{STACK_NAME}")
 
+# Sign-in (Amazon Cognito) and live updates (API Gateway WebSocket). Empty = off.
+COGNITO_POOL_ID = os.getenv("COGNITO_POOL_ID", "")
+COGNITO_CLIENT_ID = os.getenv("COGNITO_CLIENT_ID", "")
+COGNITO_REGION = os.getenv("COGNITO_REGION", os.getenv("AWS_REGION", "ap-south-1"))
+WS_URL = os.getenv("WS_URL", "")                    # wss://... for browsers
+WS_ENDPOINT = os.getenv("WS_ENDPOINT", "")          # https://... management endpoint for pushing
+CUSTOMER_TOPIC_ARN = os.getenv("CUSTOMER_TOPIC_ARN", "")  # per-customer email alerts (SNS filter policy)
+
 # Access keys. On AWS they live in Secrets Manager (ARNs below). Locally, set
 # ADMIN_KEY / INGEST_KEY to switch auth on; with neither set, local mode is open.
 ADMIN_KEY_SECRET_ARN = os.getenv("ADMIN_KEY_SECRET_ARN", "")

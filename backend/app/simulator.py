@@ -217,7 +217,7 @@ def inject(kind, flight_id=None):
         return {"ok": True}
     if kind == "no_show":
         def m(st):
-            cands = [pid for pid, p in st["pax"].items() if not p["boarded"] and not p["no_show"]
+            cands = [pid for pid, p in st["pax"].items() if not p["boarded"] and not p["no_show"] and not p.get("customer")
                      and (not flight_id or p["flight_id"] == flight_id)]
             if not cands:
                 return None
@@ -241,3 +241,34 @@ def inject(kind, flight_id=None):
         publish_events([{"type": "FLIGHT_CLOSE", "ts": now, "flight_id": flight_id}])
         return {"ok": True, "flight_id": flight_id}
     return {"ok": False, "reason": f"unknown injection {kind}"}
+
+
+def book_trip(flight_id, name, owner_sub):
+    """A signed-in customer books a demo trip: one bag checked in now for them on
+    flight_id. The simulator then moves it and boards them like any other passenger."""
+    store, now = get_store(), now_ms()
+    f = store.get_flight(flight_id)
+    if not f:
+        return {"ok": False, "reason": f"unknown flight {flight_id}"}
+    if f["status"] != "OPEN" or now > f["departure"] - (C.BOARDING_WINDOW + 30) * 1000:
+        return {"ok": False, "reason": f"bag drop for {flight_id} has closed, pick a later flight"}
+
+    def m(st):
+        st["seq"] += 1
+        tag, pid = f"0098{st['seq']:06d}", f"P{st['seq']:05d}"
+        st["bags"][tag] = {"next_at": now + _step_time(C.SORTER), "sent_ts": now}
+        st["pax"][pid] = {"board_at": f["departure"] - random.randint(15, C.BOARDING_WINDOW) * 1000,
+                          "flight_id": flight_id, "no_show": False, "boarded": False, "customer": True}
+        return tag, pid
+    tag, pid = _update_state(m)
+    store.put_passenger({"passenger_id": pid, "name": name, "flight_id": flight_id, "boarded": False,
+                         "owner_sub": owner_sub})
+    publish_events([{"type": "BAG_CHECKED", "ts": now, "tag_id": tag, "passenger_id": pid,
+                     "passenger_name": name, "flight_id": flight_id, "reader_id": random.choice(C.CHECKIN_READERS)}])
+    return {"ok": True, "tag_id": tag, "passenger_id": pid, "flight_id": flight_id,
+            "moving": status()["running"]}
+
+
+def bag_drop_open(flight, now=None):
+    now = now or now_ms()
+    return flight["status"] == "OPEN" and now <= flight["departure"] - (C.BOARDING_WINDOW + 30) * 1000

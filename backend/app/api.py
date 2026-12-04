@@ -9,13 +9,15 @@ import asyncio
 from contextlib import asynccontextmanager
 import os
 import time
-from typing import List, Literal, Optional, Union
+from typing import Annotated, List, Literal, Optional, Union
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from . import auth
+from . import customers
+from . import identity
 from . import config as C
 from . import simulator
 from .observability import cloudwatch_summary, log
@@ -50,7 +52,7 @@ async def lifespan(_app):
 
 app = FastAPI(title="CloudNex Baggage Tracker", version="2.0.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET", "POST", "OPTIONS"],
-                   allow_headers=["content-type", "x-admin-key", "x-api-key"])
+                   allow_headers=["content-type", "x-admin-key", "x-api-key", "authorization"])
 
 STATUSES = ["IN_TRANSIT", "DELAYED", "MISROUTED", "LOADED", "RECONCILED", "OFFLOADED", "LEFT_BEHIND", "HELD"]
 REQUIRED = {
@@ -172,12 +174,82 @@ def _build_dashboard():
     }
 
 
+def _mask(name):
+    """'Aarav Shah' -> 'Aarav S.' for the public board; staff see full names."""
+    parts = (name or "").split()
+    return f"{parts[0]} {parts[-1][0]}." if len(parts) > 1 else (parts[0] if parts else "")
+
+
 @app.get("/api/dashboard")
-def dashboard():
-    """Everything the ops dashboard needs in one call (cached for 1 second)."""
+def dashboard(x_admin_key: Optional[str] = Header(default=None), authorization: Optional[str] = Header(default=None)):
+    """Everything the ops dashboard needs in one call (cached for 1 second).
+    Passenger names are shortened unless the caller is staff."""
     if _cache["body"] is None or time.time() - _cache["at"] > 1.0:
         _cache["body"], _cache["at"] = _build_dashboard(), time.time()
-    return {**_cache["body"], "now": now_ms()}
+    body = {**_cache["body"], "now": now_ms()}
+    if auth.enabled() and not auth.is_admin(x_admin_key, authorization):
+        body["bags"] = [{**b, "passenger_name": _mask(b.get("passenger_name"))} for b in body["bags"]]
+    return body
+
+
+# ---------------------------------------------------------------- sign-in, customers
+
+@app.get("/api/config")
+def client_config():
+    """What the browser needs to sign in and to connect for live updates."""
+    return {"cognito": {"region": C.COGNITO_REGION, "userPoolId": C.COGNITO_POOL_ID,
+                        "clientId": C.COGNITO_CLIENT_ID} if identity.enabled() else None,
+            "wsUrl": C.WS_URL or None}
+
+
+SignedIn = Annotated[identity.User, Depends(identity.require_user)]
+
+
+@app.get("/api/me")
+def me(user: SignedIn):
+    return customers.view(user)
+
+
+class TripIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    flight_id: str = Field(max_length=32)
+
+
+class ClaimIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tag_id: str = Field(max_length=32)
+    surname: str = Field(min_length=1, max_length=40)
+
+
+class AlertsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+
+
+@app.post("/api/me/trip")
+def book_trip(body: TripIn, user: SignedIn):
+    """Book a demo trip: one bag checked in now, linked to this account."""
+    if not C.ID_RE.match(body.flight_id):
+        raise HTTPException(422, "invalid flight id")
+    r = simulator.book_trip(body.flight_id, user.name, user.sub)
+    if r.get("ok"):
+        customers.link(user, r["passenger_id"])
+        _invalidate()
+    return r
+
+
+@app.post("/api/me/claim")
+def claim_bag(body: ClaimIn, user: SignedIn):
+    """Link a bag you already checked in: its tag plus your surname."""
+    if not C.ID_RE.match(body.tag_id):
+        raise HTTPException(422, "invalid tag id")
+    return customers.claim(user, body.tag_id, body.surname)
+
+
+@app.post("/api/me/alerts")
+def email_alerts(body: AlertsIn, user: SignedIn):
+    """Switch email alerts about your bags on or off (SNS; you confirm the first email)."""
+    return customers.set_email_alerts(user, body.enabled)
 
 
 @app.get("/api/bags/{tag_id}")
