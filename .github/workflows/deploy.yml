@@ -27,10 +27,6 @@ jobs:
         with: { node-version: 20 }
       - uses: aws-actions/setup-sam@v2
         with: { use-installer: true }
-      - name: Show OIDC claims (debug, token itself is not printed)
-        run: |
-          T=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | python3 -c 'import sys,json;print(json.load(sys.stdin)["value"])')
-          echo "$T" | cut -d. -f2 | python3 -c 'import sys,base64,json;p=sys.stdin.read().strip();p+="="*(-len(p)%4);c=json.loads(base64.urlsafe_b64decode(p));print({k:c[k] for k in ("iss","aud","sub","repository","ref")})'
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ env.ROLE_ARN }}
@@ -63,9 +59,13 @@ jobs:
         run: |
           URL=$(aws cloudformation describe-stacks --stack-name $STACK --region $AWS_REGION \
             --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
-          curl -sf "$URL/api/health"
-          curl -sf -X POST "$URL/api/sim/reset" > /dev/null
+          ADMIN=$(aws secretsmanager get-secret-value --secret-id $STACK/admin-key --region $AWS_REGION --query SecretString --output text)
+          echo "::add-mask::$ADMIN"
+          curl -sf "$URL/api/health"; echo
           curl -sf "$URL/" | grep -q 'id="root"'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/sim/reset")" = "401"   # locked without a key
+          curl -sf -X POST -H "X-Admin-Key: $ADMIN" "$URL/api/sim/reset" > /dev/null
+          curl -sf -X POST -H "X-Admin-Key: $ADMIN" "$URL/api/sim/start" > /dev/null
           echo "### Live app: $URL" >> $GITHUB_STEP_SUMMARY
           echo "Dashboard + API: $URL"
 
