@@ -101,6 +101,7 @@ Resources:
       PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
       SSESpecification: { SSEEnabled: true }
       TimeToLiveSpecification: { AttributeName: expires_at, Enabled: true }
+      DeletionProtectionEnabled: true   # nobody (or no injected failure) can delete the data by accident
 
   GlobalBaggageTable:
     Type: AWS::DynamoDB::GlobalTable
@@ -127,8 +128,10 @@ Resources:
       Replicas:
         - Region: !Ref AWS::Region
           PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+          DeletionProtectionEnabled: true
         - Region: !Ref DRRegion
           PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+          DeletionProtectionEnabled: true
 
   # ---------- Alerts ----------
   AlertTopic:

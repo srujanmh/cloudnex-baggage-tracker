@@ -129,7 +129,7 @@ To deploy from your own machine instead you need AWS CLI v2, AWS SAM CLI, Python
 ./scripts/deploy.sh cloudnex-baggage ap-south-1 you@example.com   # macOS/Linux
 ```
 
-Confirm the SNS email to receive alerts. Tear down after the event with `./scripts/destroy.ps1`.
+Confirm the SNS email to receive alerts. Tear down after the event with `./scripts/destroy.ps1` (it switches off the table's deletion protection first).
 
 ## Monitoring (CloudWatch)
 
