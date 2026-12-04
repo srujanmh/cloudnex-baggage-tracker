@@ -16,10 +16,27 @@ RFID scan events from airport conveyors are streamed to AWS, where a rules engin
 |---|---|---|
 | **Misroute** | Bag read at a make-up chute that isn't its flight's chute | Divert back through the sorter recirculation loop to the correct chute (path re-routing) |
 | **Delayed / jam** | No read at the next checkpoint within 2.5× the expected travel time | Check the conveyor between the last and next reader |
+| **Missed read** (`NO_READ`) | Bag shows up at a later reader, skipping one | Check the skipped RFID antenna |
 | **Unaccompanied bag** | At gate close, the bag is loaded but its passenger did not board | Locate the bag in the hold and offload it before pushback |
 | **Missed flight** | At gate close, the passenger boarded but the bag was not loaded | Rebook the bag on the next flight with a rush tag |
 | **Wrong aircraft** | Bag scanned at another flight's loading point | Offload and transfer |
 | **Unknown tag** | RFID read with no bag source message | Send to the problem-bag station |
+| **Duplicate tag** | Same tag checked in for a different passenger or flight | Hold both bags for manual check |
+| **Late check-in** | Bag checked in after its flight closed | Hold the bag and rebook it |
+
+The engine is safe to replay: duplicate and out-of-order reads are ignored, every write is version-checked (optimistic locking), and alerts are written only after the bag's state is saved.
+
+## Measured on the live stack
+
+Load test (`.github/workflows/loadtest.yml`, 60 s at a 10,000 events/min target, whole bag journeys, 2% misroutes):
+
+| Metric | Result |
+|---|---|
+| Events accepted | 10,096 in 61.4 s (**≈9,860 events/min**) |
+| Errors | **0** of 167 requests |
+| Misroutes detected | **42 of 42** injected |
+| Engine time per event (p50) | **28 ms** |
+| Latency per 60-event batch | p50 1.67 s · p95 2.07 s · p99 5.5 s |
 
 ## Architecture
 
@@ -52,8 +69,11 @@ The Round 1 design uses Managed Apache Flink. For the build we run the same rule
   - private S3 bucket served through CloudFront OAC
   - KMS encryption on Kinesis, SNS and DynamoDB
   - least-privilege IAM per function
+  - every write needs an ingest or admin key, generated into Secrets Manager (the API fails closed if it can't read them)
+  - strict event validation and API Gateway throttling (100 req/s, burst 200)
   - optional `DeployInVpc=true`: Lambdas run in private subnets with no internet route, reaching AWS only through VPC endpoints for DynamoDB, Kinesis and SNS
 - **Fault tolerant:**
+  - idempotent, version-checked writes, so retries and replays never double-count
   - Kinesis retries with `ReportBatchItemFailures` and bisect-on-error
   - services run across multiple AZs
   - DynamoDB point-in-time recovery
@@ -62,6 +82,25 @@ The Round 1 design uses Managed Apache Flink. For the build we run the same rule
   - arm64 (Graviton) Lambdas
   - everything pay-per-use, no idle servers
   - `scripts/destroy.ps1` removes everything after the event
+
+## Live configuration today
+
+The deployed stack runs **API Gateway → FastAPI on Lambda → DynamoDB**, with SNS alerts, EventBridge schedules, Secrets Manager keys and CloudWatch alarms. The dashboard is served by the same API. Three parts are switched off until AWS finishes verifying the new account, and each one is a single parameter:
+
+| Parameter | What it turns on | Status |
+|---|---|---|
+| `UseKinesis=true` | Kinesis Data Streams in front of the rules engine (with a dead-letter queue) | waiting on account verification |
+| `EnableCdn=true` | Private S3 + CloudFront (OAC) for the dashboard | waiting on account verification |
+| `DRRegion=ap-south-2` | DynamoDB global-table replica in Hyderabad | region must be enabled |
+| `DeployInVpc=true` | Lambdas in private subnets reaching AWS only through VPC endpoints | optional |
+
+## Using the dashboard
+
+- Anyone with the link sees the dashboard **view-only**.
+- Click **🔒 View only · Unlock** and paste the admin key to get the controls. The key lives in AWS Secrets Manager as `cloudnex-baggage/admin-key` (Secrets Manager → the secret → *Retrieve secret value*). The browser remembers it until you lock again.
+- **Start simulation** runs the airport on the server (check-ins, conveyor scans, boarding, gate closes). It stops by itself after 45 minutes, so nothing runs up a bill overnight. **Stop** and **Reset day** do what they say.
+- The **Inject** buttons trigger each anomaly on demand: misroute, jam, no-show, unknown tag, close a flight, clear jams.
+- **Mark handled** on an alert resolves it.
 
 ## Run locally (no AWS needed)
 
@@ -77,66 +116,60 @@ npm install
 npm run dev        # http://localhost:5173
 ```
 
-Local mode keeps state in memory and runs the engine in-process. The dashboard's **Run simulation** button drives a simulated airport: check-ins, conveyor scans, boarding and gate closes. The **Inject anomaly** buttons trigger each detection on demand.
+Locally, state is kept in memory, the simulation starts on its own, and the controls are unlocked. Set `ADMIN_KEY` / `INGEST_KEY` in the environment to try the locked mode.
 
 ## Deploy to AWS (ap-south-1)
 
-Prerequisites: AWS CLI v2 with `aws configure` done, AWS SAM CLI, Python 3.12, and Node 18+.
+Every push to `main` deploys through GitHub Actions (`deploy-aws`): it builds the dashboard, packages the Lambda for arm64, runs `sam deploy`, and then smoke-tests the live API (including that writes without a key are refused). After each successful deploy, `e2e-live` runs the full browser check against the live site.
+
+To deploy from your own machine instead you need AWS CLI v2, AWS SAM CLI, Python 3.12 and Node 18+:
 
 ```powershell
 ./scripts/deploy.ps1 -AlertEmail you@example.com     # Windows
 ./scripts/deploy.sh cloudnex-baggage ap-south-1 you@example.com   # macOS/Linux
 ```
 
-The script builds and deploys the stack, then builds the dashboard against the new API URL and uploads it to S3/CloudFront. At the end it prints the dashboard URL. Confirm the SNS email to receive alerts.
+Confirm the SNS email to receive alerts. Tear down after the event with `./scripts/destroy.ps1`.
 
-Optional parameters:
-- `DeployInVpc=true`: private subnets and VPC endpoints.
-- `DRRegion=ap-south-2`: global-table replica. The region must be enabled in your account.
+## Monitoring
 
-Pass them with:
-
-```
-sam deploy --parameter-overrides DeployInVpc=true DRRegion=ap-south-2
-```
-
-**New AWS account still under verification?** CloudShell and CloudFront are blocked until AWS verifies the account. Lambda, DynamoDB, Kinesis and API Gateway usually work before that. Deploy only the backend:
-
-```powershell
-./scripts/deploy.ps1 -NoCdn
-```
-
-Then host the dashboard on Vercel:
-1. Import the repo.
-2. Set **Root Directory** to `frontend`.
-3. Add the env var `VITE_API_URL` set to the printed API URL.
-4. Deploy.
-
-Tear down: `./scripts/destroy.ps1`
+- **CloudWatch dashboard** `cloudnex-baggage-ops` (link in the stack output `OpsDashboardUrl`): events processed, alerts raised, engine latency, API requests/errors/latency, Lambda errors and throttles.
+- **Alarms** (sent to the ops email): API Lambda errors, background Lambda errors, API 5xx, API p95 latency over 2 s for 3 minutes, throttles.
+- Custom metrics are written as CloudWatch EMF in the `CloudNex/Baggage` namespace.
 
 ## API
 
-| Method | Path | Purpose |
-|---|---|---|
-| POST | `/api/events` | Edge ingestion: `BAG_CHECKED`, `SCAN`, `BOARDED`, `FLIGHT_CLOSE` (single event or list) |
-| GET | `/api/dashboard` | Summary, flights, bags and alerts in one call |
-| GET | `/api/bags/{tag}` | One bag with its planned route |
-| POST | `/api/alerts/{id}/resolve` | Mark an alert handled |
-| POST | `/api/flights/{id}/close` | Close the gate and run reconciliation |
-| POST | `/api/sim/reset` · `/api/sim/step` · `/api/sim/inject/{misroute,jam,no_show,unknown_tag,clear_jams}` | Simulator |
+Reads are public. Writes need a key in a header:
+- **Ingest key** `X-Api-Key`, from Secrets Manager `cloudnex-baggage/ingest-key`, for edge devices.
+- **Admin key** `X-Admin-Key`, from `cloudnex-baggage/admin-key`, for staff actions. It also works for ingest.
+
+| Method | Path | Key | Purpose |
+|---|---|---|---|
+| GET | `/api/health` · `/api/layout` · `/api/dashboard` | — | Status, airport layout, and summary/flights/bags/alerts in one call |
+| GET | `/api/bags/{tag}` · `/api/alerts?limit=` | — | One bag with its route; recent alerts |
+| POST | `/api/events` | ingest | `BAG_CHECKED`, `SCAN`, `BOARDED`, `FLIGHT_CLOSE` (one event or a list of up to 500) |
+| POST | `/api/alerts/{id}/resolve` | admin | Mark an alert handled |
+| POST | `/api/flights/{id}/close` | admin | Close the gate and run reconciliation |
+| POST | `/api/sim/start` · `stop` · `reset` · `step` | admin | Simulator |
+| POST | `/api/sim/inject/{misroute,jam,no_show,unknown_tag,close_flight,clear_jams}` | admin | Trigger an anomaly |
+
+Events are validated strictly: unknown fields, unknown readers, malformed IDs and timestamps outside the last 24 hours are rejected with 422.
 
 Example scan from an edge gateway:
 
 ```bash
-curl -X POST $API/api/events -H 'content-type: application/json' \
+curl -X POST $API/api/events \
+  -H 'content-type: application/json' -H "X-Api-Key: $INGEST_KEY" \
   -d '{"type":"SCAN","tag_id":"0098000001","reader_id":"SORT-A"}'
 ```
 
 ## Tests
 
 ```
-cd backend && python -m pytest -q
+cd backend && python -m pytest -q          # 39 tests
+python scripts/e2e_dom_check.py --url http://localhost:5173   # 59 browser checks
 ```
 
-- Unit tests cover the rules engine.
-- An end-to-end test runs API → Kinesis → stream Lambda → DynamoDB using moto.
+- **Backend (39):** rules engine (every alert type, replays, out-of-order reads, gate-close idempotency, write conflicts), API auth on every write route, payload validation, simulator start/stop/auto-stop and locking, and AWS paths on moto (Secrets Manager, Kinesis → stream Lambda → DynamoDB).
+- **Browser (59, Playwright):** every panel and map element, view-only mode, unlock, live simulation, each injected anomaly and its alert, filters, resolve, gate close and reconciliation, phone layout, and no console errors.
+- CI (`ci`) runs both on every push; `e2e-live` runs the browser checks against the deployed site; `loadtest` measures throughput on demand.
