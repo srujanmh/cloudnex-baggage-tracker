@@ -16,7 +16,7 @@ env:
   STACK: cloudnex-baggage
   ROLE_ARN: arn:aws:iam::359428598892:role/cloudnex-github-deploy
   # Switches kept as repository variables (Settings -> Secrets and variables -> Actions -> Variables)
-  USE_KINESIS: ${{ vars.USE_KINESIS || 'true' }}
+  USE_KINESIS: ${{ vars.USE_KINESIS || 'false' }}
   ENABLE_CDN: ${{ vars.ENABLE_CDN || 'false' }}
 
 jobs:
