@@ -36,11 +36,11 @@ def test_only_metrics_and_important_lines_are_logged(monkeypatch, capsys):
          "reader_id": "CHK-1", "ts": int(time.time() * 1000)},
         {"type": "SCAN", "tag_id": "GHOST1", "reader_id": "SORT-A", "ts": int(time.time() * 1000)},
     ])
-    lines = [json.loads(l) for l in capsys.readouterr().out.strip().splitlines()]
-    emf = [l for l in lines if "_aws" in l]
+    lines = [json.loads(ln) for ln in capsys.readouterr().out.strip().splitlines()]
+    emf = [ln for ln in lines if "_aws" in ln]
     assert len(emf) == 1 and emf[0]["EventsProcessed"] == 2 and "CriticalAlerts" in emf[0]
-    others = [l for l in lines if "_aws" not in l]
-    assert all(l["level"] in ("WARN", "ERROR") for l in others)  # nothing chatty
+    others = [ln for ln in lines if "_aws" not in ln]
+    assert all(ln["level"] in ("WARN", "ERROR") for ln in others)  # nothing chatty
     monkeypatch.setattr(S, "_store", None)
 
 
@@ -76,7 +76,7 @@ def test_dashboard_reads_metrics_alarms_and_logs_from_cloudwatch(monkeypatch):
         assert body["connected"] is True
         assert body["app"]["events"] == 120 and body["app"]["alerts"] == 4
         assert body["alarms"] == [{"name": "Api 5xx", "state": body["alarms"][0]["state"], "since": body["alarms"][0]["since"]}]
-        msgs = [l["msg"] for l in body["logs"]]
+        msgs = [ln["msg"] for ln in body["logs"]]
         assert any("MISROUTE" in m and "T9" in m for m in msgs) and "SNS publish failed" in msgs
         assert body["links"]["dashboard"].endswith("cloudnex-baggage-ops")
         assert "problems" not in body, body.get("problems")

@@ -99,7 +99,7 @@ The deployed stack runs **API Gateway → FastAPI on Lambda → DynamoDB**, with
 - Anyone with the link sees the dashboard **view-only**.
 - Click **🔒 View only · Unlock** and paste the admin key to get the controls. The key lives in AWS Secrets Manager as `cloudnex-baggage/admin-key` (Secrets Manager → the secret → *Retrieve secret value*). The browser remembers it until you lock again.
 - **Start simulation** runs the airport on the server (check-ins, conveyor scans, boarding, gate closes). It stops by itself after 45 minutes, so nothing runs up a bill overnight. **Stop** and **Reset day** do what they say.
-- The **Inject** buttons trigger each anomaly on demand: misroute, jam, no-show, unknown tag, close a flight, clear jams.
+- The **Inject** buttons trigger each anomaly on demand: misroute, jam, no-show, unknown tag, clear jams. **Close gate** on a flight card runs reconciliation.
 - **Mark handled** on an alert resolves it.
 
 ## Run locally (no AWS needed)
@@ -122,7 +122,7 @@ Locally, state is kept in memory, the simulation starts on its own, and the cont
 
 Every push to `main` deploys through GitHub Actions (`deploy-aws`): it builds the dashboard, packages the Lambda for arm64, runs `sam deploy`, and then smoke-tests the live API (including that writes without a key are refused). After each successful deploy, `e2e-live` runs the full browser check against the live site.
 
-To deploy from your own machine instead you need AWS CLI v2, AWS SAM CLI, Python 3.12 and Node 18+:
+To deploy from your own machine instead you need AWS CLI v2, AWS SAM CLI, Python 3.12 and Node 22+:
 
 ```powershell
 ./scripts/deploy.ps1 -AlertEmail you@example.com     # Windows
@@ -158,7 +158,7 @@ Reads are public. Writes need a key in a header:
 | POST | `/api/alerts/{id}/resolve` | admin | Mark an alert handled |
 | POST | `/api/flights/{id}/close` | admin | Close the gate and run reconciliation |
 | POST | `/api/sim/start` · `stop` · `reset` · `step` | admin | Simulator |
-| POST | `/api/sim/inject/{misroute,jam,no_show,unknown_tag,close_flight,clear_jams}` | admin | Trigger an anomaly |
+| POST | `/api/sim/inject/{misroute,jam,no_show,unknown_tag,clear_jams}` | admin | Trigger an anomaly |
 
 Events are validated strictly: unknown fields, unknown readers, malformed IDs and timestamps outside the last 24 hours are rejected with 422.
 

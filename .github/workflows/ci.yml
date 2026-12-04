@@ -9,13 +9,19 @@ jobs:
         with: { python-version: "3.12" }
       - run: pip install -r backend/requirements-dev.txt "moto[dynamodb,kinesis,sns,secretsmanager]"
       - run: cd backend && python -m pytest -q
+      - name: Lint (ruff)
+        run: pip install ruff && ruff check backend scripts --select E,F,W,B --ignore E501
+      - name: Known vulnerabilities in runtime dependencies
+        run: pip install pip-audit && pip-audit -r backend/requirements.txt
   frontend:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: 20 }
+        with: { node-version: 22 }
       - run: cd frontend && npm ci && npm run build
+      - name: Known vulnerabilities (npm)
+        run: cd frontend && npm audit --audit-level=moderate
   browser-e2e:
     runs-on: ubuntu-latest
     steps:
@@ -23,7 +29,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
       - uses: actions/setup-node@v4
-        with: { node-version: 20 }
+        with: { node-version: 22 }
       - run: pip install -r backend/requirements-dev.txt playwright && python -m playwright install --with-deps chromium
       - run: cd frontend && npm ci && npm run build
       - name: Start API (auth on) and dashboard

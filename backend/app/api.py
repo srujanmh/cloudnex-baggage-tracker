@@ -6,6 +6,7 @@ Admin key: simulator controls, gate close, alert resolve, reset.
 Runs locally with uvicorn or on Lambda through Mangum.
 """
 import asyncio
+from contextlib import asynccontextmanager
 import os
 import time
 from typing import List, Literal, Optional, Union
@@ -21,7 +22,33 @@ from .observability import cloudwatch_summary, log
 from .store import get_store
 from .transport import now_ms, publish_events
 
-app = FastAPI(title="CloudNex Baggage Tracker", version="2.0.0")
+@asynccontextmanager
+async def lifespan(_app):
+    """Local mode only: seed a day and run the simulator in-process
+    (on AWS the scheduled simulator Lambda does this; Mangum runs with lifespan off)."""
+    task = None
+    if C.MODE == "local":
+        simulator.reset(running=True)
+
+        async def runner():
+            while True:
+                await asyncio.sleep(C.SIM_STEP_SECONDS)
+                try:
+                    if simulator.status()["running"]:
+                        simulator.step()
+                    else:
+                        from . import engine
+                        engine.sweep(get_store(), now_ms())
+                except Exception as exc:
+                    log("ERROR", "local simulator step failed", error=str(exc))
+
+        task = asyncio.create_task(runner())
+    yield
+    if task:
+        task.cancel()
+
+
+app = FastAPI(title="CloudNex Baggage Tracker", version="2.0.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET", "POST", "OPTIONS"],
                    allow_headers=["content-type", "x-admin-key", "x-api-key"])
 
@@ -88,26 +115,6 @@ _cache = {"at": 0.0, "body": None}
 
 def _invalidate():
     _cache["at"] = 0.0
-
-
-@app.on_event("startup")
-async def _startup():
-    if C.MODE == "local":
-        simulator.reset(running=True)
-
-        async def runner():  # local stand-in for the scheduled simulator Lambda
-            while True:
-                await asyncio.sleep(C.SIM_STEP_SECONDS)
-                try:
-                    if simulator.status()["running"]:
-                        simulator.step()
-                    else:
-                        from . import engine
-                        engine.sweep(get_store(), now_ms())
-                except Exception as exc:
-                    print(f"local simulator step failed: {exc}")
-
-        asyncio.create_task(runner())
 
 
 @app.get("/api/cloudwatch")

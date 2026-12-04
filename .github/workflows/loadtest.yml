@@ -13,6 +13,8 @@ permissions:
   id-token: write
   contents: read
 
+concurrency: { group: live-site, cancel-in-progress: false }
+
 env:
   AWS_REGION: ap-south-1
   STACK: cloudnex-baggage

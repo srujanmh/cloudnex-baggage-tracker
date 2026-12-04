@@ -11,7 +11,6 @@ and no browser console errors. Exits non-zero on the first failed check.
 """
 import argparse
 import re
-import sys
 import time
 
 from playwright.sync_api import sync_playwright
@@ -189,7 +188,8 @@ def main():
         name = card.query_selector("b").inner_text()
         card.query_selector("button:has-text('Close gate')").click()
         check("gate close accepted", wait_for(lambda: f"Close {name} ✓" in toast(), 10), toast())
-        card = lambda: page.query_selector_all(".flight")[0]
+        def card():
+            return page.query_selector_all(".flight")[0]
         check("flight card shows Closed", wait_for(lambda: card().query_selector(".pill").inner_text() == "Closed", 20))
         check("reconciliation counts", all(w in card().inner_text() for w in ("reconciled", "offloaded", "left behind")))
         check("plane shows gate closed", wait_for(lambda: len(page.query_selector_all(".conveyor .plane.closed")) >= 1, 15))
@@ -217,8 +217,8 @@ def main():
             check("CloudWatch: engine metrics recorded", body and body["app"]["events"] > 0,
                   str(body and body.get("app")))
             check("CloudWatch: alert lines in the important log", body and any(
-                k in l["msg"] for l in body["logs"] for k in ("MISROUTE", "UNKNOWN", "DELAYED", "WRONG", "UNACCOMPANIED", "MISSED")),
-                  str(body and [l["msg"] for l in body["logs"][:3]]))
+                k in ln["msg"] for ln in body["logs"] for k in ("MISROUTE", "UNKNOWN", "DELAYED", "WRONG", "UNACCOMPANIED", "MISSED")),
+                  str(body and [ln["msg"] for ln in body["logs"][:3]]))
             page.reload()
             check("CloudWatch: log lines shown on the dashboard", wait_for(lambda: len(page.query_selector_all(".cw .logline")) > 0, 30))
 

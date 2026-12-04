@@ -92,7 +92,7 @@ def _queries(api_id):
         add("api_5xx", "AWS/ApiGateway", "5xx", "Sum", {"ApiId": api_id})
         add("api_4xx", "AWS/ApiGateway", "4xx", "Sum", {"ApiId": api_id})
         add("api_p95", "AWS/ApiGateway", "Latency", "p95", {"ApiId": api_id})
-    for i, (label, name) in enumerate(_functions().items()):
+    for i, name in enumerate(_functions().values()):
         dims = {"FunctionName": name}
         add(f"f{i}_inv", "AWS/Lambda", "Invocations", "Sum", dims)
         add(f"f{i}_err", "AWS/Lambda", "Errors", "Sum", dims)
@@ -183,7 +183,7 @@ def cloudwatch_summary(api_id: str = ""):
             elif isinstance(msg, dict):
                 msg = msg.get("errorMessage") or json.dumps(msg)[:200]
             lines.append({"ts": ev["timestamp"], "level": d.get("level"), "fn": d.get("fn", ""), "msg": str(msg)[:200]})
-        body["logs"] = sorted(lines, key=lambda l: l["ts"], reverse=True)[:15]
+        body["logs"] = sorted(lines, key=lambda line: line["ts"], reverse=True)[:15]
     except Exception as exc:
         problems.append(f"logs: {type(exc).__name__}")
 

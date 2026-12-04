@@ -161,8 +161,8 @@ class DynamoStore:
         item = _dyn({**obj, "pk": pk, "sk": "META", "expires_at": self._ttl(), "_v": (v or 0) + 1, **extra})
         try:
             self.t.put_item(Item=item, ConditionExpression=cond)
-        except self.t.meta.client.exceptions.ConditionalCheckFailedException:
-            raise ConflictError()
+        except self.t.meta.client.exceptions.ConditionalCheckFailedException as exc:
+            raise ConflictError() from exc
         obj["_v"] = (v or 0) + 1
 
     def _scan(self, **kw):

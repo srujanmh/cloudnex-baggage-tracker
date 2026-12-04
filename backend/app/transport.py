@@ -46,7 +46,7 @@ def publish_events(events):
                 r = k.put_records(StreamName=C.STREAM_NAME, Records=records)
                 if not r.get("FailedRecordCount"):
                     break
-                records = [rec for rec, res in zip(records, r["Records"]) if "ErrorCode" in res]
+                records = [rec for rec, res in zip(records, r["Records"], strict=True) if "ErrorCode" in res]
                 time.sleep(0.2 * (2 ** attempt))
             else:
                 raise RuntimeError(f"{len(records)} events could not be written to Kinesis")

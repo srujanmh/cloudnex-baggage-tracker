@@ -1,5 +1,5 @@
 # Deploy backend (SAM) + dashboard (S3/CloudFront) from Windows PowerShell.
-# Prereqs: AWS CLI v2, AWS SAM CLI, Python 3.x, Node 18+, `aws configure` done.
+# Prereqs: AWS CLI v2, AWS SAM CLI, Python 3.x, Node 22+, `aws configure` done.
 param(
   [string]$Stack = "cloudnex-baggage",
   [string]$Region = "ap-south-1",

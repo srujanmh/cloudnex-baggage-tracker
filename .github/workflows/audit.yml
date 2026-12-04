@@ -1,0 +1,46 @@
+name: audit
+# Full check of the deployed system: every AWS resource against the design,
+# then every live API endpoint. Read-only on AWS; leaves a fresh running day.
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency: { group: live-site, cancel-in-progress: false }
+
+env:
+  AWS_REGION: ap-south-1
+  STACK: cloudnex-baggage
+  ROLE_ARN: arn:aws:iam::359428598892:role/cloudnex-github-deploy
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install boto3
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: AWS resources
+        id: aws
+        continue-on-error: true
+        run: python scripts/aws_audit.py --stack $STACK --region $AWS_REGION --summary $GITHUB_STEP_SUMMARY
+      - name: Live API
+        id: api
+        continue-on-error: true
+        run: |
+          URL=$(aws cloudformation describe-stacks --stack-name $STACK --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
+          ADMIN=$(aws secretsmanager get-secret-value --secret-id $STACK/admin-key --query SecretString --output text)
+          INGEST=$(aws secretsmanager get-secret-value --secret-id $STACK/ingest-key --query SecretString --output text)
+          echo "::add-mask::$ADMIN"; echo "::add-mask::$INGEST"
+          python scripts/api_audit.py --url "$URL" --admin-key "$ADMIN" --ingest-key "$INGEST" --summary $GITHUB_STEP_SUMMARY
+      - name: Result
+        run: |
+          echo "AWS audit: ${{ steps.aws.outcome }} · API audit: ${{ steps.api.outcome }}"
+          test "${{ steps.aws.outcome }}" = success && test "${{ steps.api.outcome }}" = success

@@ -104,7 +104,8 @@ def main():
     took = time.time() - start
 
     lat.sort()
-    pct = lambda q: round(lat[min(len(lat) - 1, int(q * len(lat)))]) if lat else None
+    def pct(q):
+        return round(lat[min(len(lat) - 1, int(q * len(lat)))]) if lat else None
     res = {
         "target_events_per_min": a.rate, "duration_s": round(took, 1), "events_accepted": sent,
         "achieved_events_per_min": round(sent / took * 60), "requests": len(lat) + len(errors),
