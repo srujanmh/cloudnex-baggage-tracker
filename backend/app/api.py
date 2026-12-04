@@ -16,6 +16,16 @@ from .transport import now_ms, publish_events
 app = FastAPI(title="CloudNex Baggage Tracker", version="1.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
+@app.middleware("http")
+async def no_cache_html(request, call_next):
+    """The dashboard's index.html must never be cached, so a refresh always loads the latest build
+    (its JS/CSS files have hashed names and can be cached)."""
+    response = await call_next(request)
+    if response.headers.get("content-type", "").startswith("text/html"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
 STATUSES = ["IN_TRANSIT", "DELAYED", "MISROUTED", "LOADED", "RECONCILED", "OFFLOADED", "LEFT_BEHIND", "HELD"]
 
 
