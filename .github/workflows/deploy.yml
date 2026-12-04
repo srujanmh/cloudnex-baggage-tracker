@@ -84,7 +84,8 @@ jobs:
           curl -sf -X POST -H "X-Admin-Key: $ADMIN" "$URL/api/sim/start" > /dev/null
           echo "### Live app: $URL" >> $GITHUB_STEP_SUMMARY
           echo "Dashboard + API: $URL"
-          curl -sf "$URL/api/cloudwatch" > cw.json
+          curl -sf -H "X-Admin-Key: $ADMIN" "$URL/api/cloudwatch" > cw.json
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$URL/api/dashboard")" = "401"   # the board needs a sign-in
           python3 - <<'PY' | tee -a $GITHUB_STEP_SUMMARY
           import json
           c = json.load(open("cw.json"))
