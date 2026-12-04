@@ -73,7 +73,7 @@ def main():
         check("title", page.inner_text("h1") == "Baggage Reconciliation & Routing Ops")
         check("mode label", re.search(r"AWS|Local", page.inner_text(".mode")), page.inner_text(".mode"))
         check("live dot green", page.query_selector(".dot.ok") is not None)
-        labels = [k.inner_text() for k in page.query_selector_all(".kpi .kl")]
+        labels = [k.inner_text() for k in page.query_selector_all(".kpis .kpi .kl")]
         check("7 KPI tiles", labels == ["Bags tracked", "In transit", "Delayed", "Misrouted", "Loaded / reconciled",
                                         "Offloaded", "Open alerts"], str(labels))
         check("map: 3 check-in desks", len(page.query_selector_all(".conveyor .desk")) == 3)
@@ -87,10 +87,30 @@ def main():
         flights = page.query_selector_all(".flight")
         check("4 flight cards", len(flights) == 4)
         check("flight cards show countdown", all("gate closes in" in f.inner_text() for f in flights))
-        check("bag table headers", [t.inner_text() for t in page.query_selector_all("thead th")] ==
+        check("bag table headers", [t.inner_text() for t in page.query_selector_all("table:not(.cwtable) thead th")] ==
               ["Bag tag", "Passenger", "Flight", "Last seen", "Next reader", "Status", "Pax boarded", "Scans"])
         check("filters: All, Needs attention + 4 flights", len(page.query_selector_all(".filters button")) == 6)
         check("footer", "Team Void" in page.inner_text("footer"))
+
+        # ---------- 1b. AWS CloudWatch panel ----------
+        live_aws = "AWS" in page.inner_text(".mode")
+        cw = page.query_selector("[data-testid=cloudwatch]")
+        check("CloudWatch panel present", cw is not None and "AWS CloudWatch" in cw.inner_text())
+        if live_aws:
+            check("CloudWatch: 7 live tiles", wait_for(lambda: len(page.query_selector_all(".cwtiles .kpi")) == 7, 30))
+            tiles = [t.inner_text() for t in page.query_selector_all(".cwtiles .kpi .kl")]
+            check("CloudWatch: tile labels", tiles == ["Events processed", "Alerts raised", "Critical alerts", "Engine p95 / event",
+                                                     "API requests", "API 5xx errors", "API p95 latency"], str(tiles))
+            alarms = [x.inner_text() for x in page.query_selector_all(".cwalarms .alarm")]
+            check("CloudWatch: stack alarms listed", len(alarms) >= 5, "; ".join(alarms))
+            fns = [r.query_selector("td").inner_text() for r in page.query_selector_all(".cwtable tbody tr")]
+            check("CloudWatch: Lambda health rows", {"API", "Simulator", "Sweep"} <= set(fns), str(fns))
+            check("CloudWatch: links to console", len(page.query_selector_all(".cwlinks a")) == 3)
+            st, body = api("/api/cloudwatch")
+            check("CloudWatch: read with no permission errors", st == 200 and body.get("connected") and not body.get("problems"),
+                  str(body.get("problems")))
+        else:
+            check("CloudWatch: local mode explains it is AWS-only", "Local demo mode" in cw.inner_text())
         check("simulation shows stopped", page.inner_text(".simstate") == "Simulation stopped")
 
         # ---------- 2. View-only lock ----------
@@ -121,8 +141,8 @@ def main():
         check("simulation running", wait_for(lambda: page.inner_text(".simstate").startswith("Simulation running"), 15),
               page.inner_text(".simstate"))
         check("auto-stop countdown shown", re.search(r"stops in \d+:\d\d", page.inner_text(".simstate")))
-        check("bags arrive", wait_for(lambda: int(page.inner_text(".kpi .kv")) > 0, 90),
-              page.inner_text(".kpi .kv"))
+        check("bags arrive", wait_for(lambda: int(page.inner_text(".kpis .kpi .kv")) > 0, 90),
+              page.inner_text(".kpis .kpi .kv"))
         check("suitcases drawn on map", wait_for(lambda: len(page.query_selector_all(".conveyor .bag")) > 0, 20))
         check("suitcase tooltip", page.query_selector(".conveyor g > title") is not None)
         check("bag rows in table", wait_for(lambda: len(page.query_selector_all("tbody tr")) > 0, 20))
@@ -182,11 +202,25 @@ def main():
         page.click("header button:has-text('❚❚ Stop')")
         check("simulation stops", wait_for(lambda: page.inner_text(".simstate") == "Simulation stopped", 15))
         page.click("header button:has-text('Reset day')")
-        check("reset clears bags", wait_for(lambda: page.inner_text(".kpi .kv") == "0", 20))
+        check("reset clears bags", wait_for(lambda: page.inner_text(".kpis .kpi .kv") == "0", 20))
         check("reset reopens flights", wait_for(lambda: all(f.query_selector(".pill").inner_text() != "Closed"
                                                              for f in page.query_selector_all(".flight")), 15))
         page.click(".lockbtn")
         check("lock returns to view-only", wait_for(lambda: "View only" in page.inner_text(".lockbtn"), 5))
+
+        # ---------- 9b. The run shows up in CloudWatch ----------
+        if live_aws:
+            def cw_ready():
+                st, body = api("/api/cloudwatch")
+                return st == 200 and body.get("logs") and (body.get("app") or {}).get("events", 0) > 0 and body
+            body = wait_for(cw_ready, 180, step=15)
+            check("CloudWatch: engine metrics recorded", body and body["app"]["events"] > 0,
+                  str(body and body.get("app")))
+            check("CloudWatch: alert lines in the important log", body and any(
+                k in l["msg"] for l in body["logs"] for k in ("MISROUTE", "UNKNOWN", "DELAYED", "WRONG", "UNACCOMPANIED", "MISSED")),
+                  str(body and [l["msg"] for l in body["logs"][:3]]))
+            page.reload()
+            check("CloudWatch: log lines shown on the dashboard", wait_for(lambda: len(page.query_selector_all(".cw .logline")) > 0, 30))
 
         # ---------- 10. Phone layout ----------
         phone = browser.new_page(viewport={"width": 390, "height": 844})

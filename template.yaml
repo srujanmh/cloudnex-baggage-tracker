@@ -47,6 +47,11 @@ Globals:
     Timeout: 20
     Tracing: Active
     CodeUri: backend/
+    LoggingConfig:                  # keep only what matters in CloudWatch Logs
+      LogFormat: JSON
+      ApplicationLogLevel: INFO     # our code writes only metrics (EMF), alerts (WARN) and errors
+      SystemLogLevel: WARN          # drops Lambda's START / END / REPORT lines
+      LogGroup: !Ref AppLogGroup    # one group for all functions, 7-day retention
     Environment:
       Variables:
         APP_MODE: aws
@@ -55,6 +60,8 @@ Globals:
         ALERT_TOPIC_ARN: !Ref AlertTopic
         ADMIN_KEY_SECRET_ARN: !Ref AdminKeySecret
         INGEST_KEY_SECRET_ARN: !Ref IngestKeySecret
+        STACK_NAME: !Ref AWS::StackName
+        LOG_GROUP: !Ref AppLogGroup
     VpcConfig: !If
       - UseVpc
       - SecurityGroupIds: [!Ref LambdaSecurityGroup]
@@ -167,6 +174,13 @@ Resources:
       Protocol: email
       Endpoint: !Ref AlertEmail
 
+  # ---------- Logs: one group, short retention ----------
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/cloudnex/${AWS::StackName}"
+      RetentionInDays: 7
+
   # ---------- Compute ----------
   HttpApi:
     Type: AWS::Serverless::HttpApi
@@ -187,8 +201,16 @@ Resources:
       Environment:
         Variables:
           SIM_FUNCTION_NAME: !Ref SimFunction
+          SWEEP_FUNCTION_NAME: !Ref SweepFunction
+          STREAM_FUNCTION_NAME: !If [HasKinesis, !Ref StreamProcessorFunction, ""]
       Policies:
         - Statement:
+            - Effect: Allow             # read-only: the dashboard's live CloudWatch panel
+              Action: [cloudwatch:GetMetricData, cloudwatch:DescribeAlarms]
+              Resource: "*"
+            - Effect: Allow
+              Action: logs:FilterLogEvents
+              Resource: !GetAtt AppLogGroup.Arn
             - Effect: Allow
               Action: secretsmanager:GetSecretValue
               Resource: [!Ref AdminKeySecret, !Ref IngestKeySecret]
@@ -369,10 +391,11 @@ Resources:
            {"type":"text","x":0,"y":0,"width":24,"height":2,"properties":{"markdown":"## Baggage tracker operations\nAPI traffic and errors, engine throughput and latency, Lambda health and DynamoDB load. Alarms email the ops topic."}},
            {"type":"metric","x":0,"y":2,"width":8,"height":6,"properties":{"title":"API requests and errors","region":"${AWS::Region}","stat":"Sum","period":60,"metrics":[["AWS/ApiGateway","Count","ApiId","${HttpApi}"],[".","4xx",".","."],[".","5xx",".","."]]}},
            {"type":"metric","x":8,"y":2,"width":8,"height":6,"properties":{"title":"API latency (ms)","region":"${AWS::Region}","period":60,"metrics":[["AWS/ApiGateway","Latency","ApiId","${HttpApi}",{"stat":"p50"}],["...",{"stat":"p95"}],["...",{"stat":"p99"}]]}},
-           {"type":"metric","x":16,"y":2,"width":8,"height":6,"properties":{"title":"Engine: events, alerts, latency per event (ms)","region":"${AWS::Region}","period":60,"metrics":[["CloudNex/Baggage","EventsProcessed",{"stat":"Sum"}],[".","AlertsRaised",{"stat":"Sum"}],[".","EngineLatencyMs",{"stat":"p95","yAxis":"right"}]]}},
+           {"type":"metric","x":16,"y":2,"width":8,"height":6,"properties":{"title":"Engine: events, alerts, latency per event (ms)","region":"${AWS::Region}","period":60,"metrics":[["CloudNex/Baggage","EventsProcessed",{"stat":"Sum"}],[".","AlertsRaised",{"stat":"Sum"}],[".","CriticalAlerts",{"stat":"Sum"}],[".","EngineLatencyMs",{"stat":"p95","yAxis":"right"}]]}},
            {"type":"metric","x":0,"y":8,"width":8,"height":6,"properties":{"title":"Lambda errors and throttles","region":"${AWS::Region}","stat":"Sum","period":60,"metrics":[["AWS/Lambda","Errors","FunctionName","${ApiFunction}"],["...","${SimFunction}"],["...","${SweepFunction}"],[".","Throttles",".","${ApiFunction}"]]}},
            {"type":"metric","x":8,"y":8,"width":8,"height":6,"properties":{"title":"Lambda duration p95 (ms)","region":"${AWS::Region}","stat":"p95","period":60,"metrics":[["AWS/Lambda","Duration","FunctionName","${ApiFunction}"],["...","${SweepFunction}"]]}},
            {"type":"metric","x":16,"y":8,"width":8,"height":6,"properties":{"title":"DynamoDB load","region":"${AWS::Region}","stat":"Sum","period":60,"metrics":[["AWS/DynamoDB","ConsumedWriteCapacityUnits","TableName","${Table}"],[".","ConsumedReadCapacityUnits",".","."],[".","ThrottledRequests",".","."]]}},
+           {"type":"log","x":0,"y":17,"width":24,"height":7,"properties":{"title":"Important events (critical/high alerts and errors)","region":"${AWS::Region}","view":"table","query":"SOURCE '${AppLogGroup}' | fields @timestamp, level, fn, msg, type, severity, tag, flight, error | filter level in ['WARN','ERROR'] | sort @timestamp desc | limit 50"}},
            {"type":"alarm","x":0,"y":14,"width":24,"height":3,"properties":{"title":"Alarms","alarms":["${ApiErrorsAlarm.Arn}","${BackgroundErrorsAlarm.Arn}","${Api5xxAlarm.Arn}","${ApiLatencyAlarm.Arn}","${ThrottlesAlarm.Arn}"]}}
           ]}
         - Table: !If [HasDR, !Ref GlobalBaggageTable, !Ref BaggageTable]
@@ -527,6 +550,28 @@ Resources:
       SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
       SecurityGroupIds: [!Ref EndpointSecurityGroup]
 
+  MonitoringEndpoint:               # CloudWatch metrics + alarms for the live panel
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseVpc
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.monitoring"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+
+  LogsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseVpc
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.logs"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+
   LambdaEndpoint:
     Type: AWS::EC2::VPCEndpoint
     Condition: UseVpc
@@ -559,6 +604,15 @@ Outputs:
   OpsDashboardUrl:
     Description: CloudWatch operations dashboard
     Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/${AWS::StackName}-ops"
+  LiveCloudWatchJson:
+    Description: The same CloudWatch figures the dashboard panel shows (metrics, alarms, important logs)
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/api/cloudwatch"
+  AppLogGroupName:
+    Description: The one log group all functions write to (JSON, important lines only, 7 days)
+    Value: !Ref AppLogGroup
+  AlarmsUrl:
+    Description: CloudWatch alarms for this stack
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#alarmsV2:?search=${AWS::StackName}"
   ApiUrl:
     Description: Dashboard + API base URL (dashboard at /, API at /api)
     Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"

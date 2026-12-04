@@ -4,7 +4,8 @@ import json
 
 from . import engine
 from .store import get_store
-from .transport import emit_metrics, notify, now_ms, run_engine
+from .observability import emit_metrics, log
+from .transport import notify, now_ms, run_engine
 
 _mangum = None
 
@@ -29,7 +30,7 @@ def stream_handler(event, context):
         try:
             run_engine([json.loads(base64.b64decode(rec["kinesis"]["data"]))])
         except Exception as exc:
-            print(f"failed record {rec['kinesis'].get('sequenceNumber')}: {exc}")
+            log("ERROR", "stream record failed", sequence=rec["kinesis"].get("sequenceNumber"), error=str(exc))
             failures = [{"itemIdentifier": r["kinesis"]["sequenceNumber"]} for r in records[i:]]
             break
     return {"batchItemFailures": failures}
@@ -39,7 +40,7 @@ def sweep_handler(event, context):
     """EventBridge schedule (every minute) -> flag bags that missed a checkpoint."""
     alerts = engine.sweep(get_store(), now_ms())
     notify(alerts)
-    emit_metrics(0, len(alerts))
+    emit_metrics(0, alerts)
     return {"delayed": len(alerts)}
 
 

@@ -29,7 +29,8 @@ def _key(plain_env: str, arn: str) -> Optional[str]:
             import boto3
             _cache[arn] = boto3.client("secretsmanager").get_secret_value(SecretId=arn)["SecretString"].strip()
         except Exception as exc:  # fail closed, never open
-            print(f"could not read secret {arn}: {exc}")
+            from .observability import log
+            log("ERROR", "could not read secret", secret=arn.rsplit(":", 1)[-1], error=type(exc).__name__)
             return None
     return _cache[arn]
 

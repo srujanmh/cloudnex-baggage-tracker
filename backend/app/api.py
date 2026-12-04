@@ -10,13 +10,14 @@ import os
 import time
 from typing import List, Literal, Optional, Union
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from . import auth
 from . import config as C
 from . import simulator
+from .observability import cloudwatch_summary, log
 from .store import get_store
 from .transport import now_ms, publish_events
 
@@ -107,6 +108,14 @@ async def _startup():
                     print(f"local simulator step failed: {exc}")
 
         asyncio.create_task(runner())
+
+
+@app.get("/api/cloudwatch")
+def cloudwatch(request: Request):
+    """Live figures read straight from CloudWatch: key metrics for the last hour,
+    alarm states and the latest important log lines (cached 30 s)."""
+    api_id = (request.scope.get("aws.event") or {}).get("requestContext", {}).get("apiId", "")
+    return cloudwatch_summary(api_id)
 
 
 @app.get("/api/health")
@@ -223,7 +232,7 @@ def _kick_runner():
             import boto3
             boto3.client("lambda").invoke(FunctionName=C.SIM_FUNCTION_NAME, InvocationType="Event")
         except Exception as exc:  # the schedule still starts it within a minute
-            print(f"could not start simulator now: {exc}")
+            log("WARN", "could not start simulator now", error=str(exc))
 
 
 @app.post("/api/sim/start", dependencies=admin)

@@ -131,3 +131,30 @@ button:disabled { opacity: .45; cursor: not-allowed; border-color: var(--line); 
 .unlock code { color: var(--teal); }
 .unlock input { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; min-width: 260px; }
 .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+
+/* ---- AWS CloudWatch panel ---- */
+.cwlinks { display: flex; gap: 12px; font-size: 13px; }
+.cwlinks a { color: var(--cyan); text-decoration: none; }
+.cwlinks a:hover { text-decoration: underline; }
+.cwtiles { display: grid; grid-template-columns: repeat(7, 1fr); gap: 10px; margin: 8px 0 12px; }
+.cwtiles .kpi { padding: 10px 12px; }
+.cwtiles .kv { font-size: 20px; }
+.cwalarms { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+.alarm { font-size: 12px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+.alarm.OK { color: var(--green); border-color: #1F5E4A; background: #0D2A22; }
+.alarm.ALARM { color: var(--red); border-color: #7F2A2A; background: #3B1414; font-weight: 700; }
+.cwgrid { display: grid; grid-template-columns: 1fr 1.3fr; gap: 14px; align-items: start; }
+.cwtable td.r, .cwalarms .r, .cwfoot .r { color: var(--red); }
+.cwlogs { display: flex; flex-direction: column; gap: 4px; max-height: 260px; overflow-y: auto; }
+.logline { display: grid; grid-template-columns: auto auto auto 1fr; gap: 8px; font-size: 12px; padding: 4px 6px; border-radius: 6px; background: var(--panel2); align-items: baseline; }
+.logline .lvl { font-weight: 700; color: var(--amber); }
+.logline.ERROR .lvl { color: var(--red); }
+.logline .fn { color: var(--cyan); }
+.logline .lmsg { overflow-wrap: anywhere; }
+.cwfoot { margin-top: 10px; }
+@media (max-width: 1100px) { .cwtiles { grid-template-columns: repeat(4, 1fr); } .cwgrid { grid-template-columns: 1fr; } }
+@media (max-width: 640px) {
+  .cwtiles { grid-template-columns: 1fr 1fr; }
+  .cw table th:nth-child(5), .cw table td:nth-child(5) { display: table-cell; }
+  .logline { grid-template-columns: auto auto 1fr; } .logline .fn { display: none; }
+}

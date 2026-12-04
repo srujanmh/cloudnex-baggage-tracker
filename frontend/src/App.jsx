@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ConveyorMap from './ConveyorMap.jsx'
+import CloudWatchPanel from './CloudWatchPanel.jsx'
 
 const API = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '')
 const KEY_STORE = 'cloudnex-admin-key'
@@ -228,6 +229,8 @@ export default function App() {
         })}
       </section>
 
+      <CloudWatchPanel />
+
       <div className="panel">
         <div className="table-head">
           <h2>Bags</h2>
@@ -261,7 +264,7 @@ export default function App() {
         {bags.length === 0 && <div className="empty">No bags match this filter.</div>}
       </div>
 
-      <footer>Team Void · GM University · CloudNex 2K26 — RFID readers → API Gateway → Lambda rules engine → DynamoDB → this dashboard</footer>
+      <footer>Team Void · GM University · CloudNex 2K26 — RFID readers → API Gateway → Lambda rules engine → DynamoDB → this dashboard · monitored by CloudWatch</footer>
     </div>
   )
 }

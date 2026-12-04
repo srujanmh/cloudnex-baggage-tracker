@@ -68,6 +68,26 @@ jobs:
           curl -sf -X POST -H "X-Admin-Key: $ADMIN" "$URL/api/sim/start" > /dev/null
           echo "### Live app: $URL" >> $GITHUB_STEP_SUMMARY
           echo "Dashboard + API: $URL"
+          curl -sf "$URL/api/cloudwatch" > cw.json
+          python3 - <<'PY' | tee -a $GITHUB_STEP_SUMMARY
+          import json
+          c = json.load(open("cw.json"))
+          assert c.get("connected"), c
+          assert not c.get("problems"), c["problems"]  # the API Lambda can read CloudWatch
+          a, api = c["app"], c["api"]
+          print(f"\n### CloudWatch (live, last {c['window_min']} min, read by the API Lambda)\n")
+          print("| Events | Alerts | Critical | Engine p95 | API requests | API 5xx | API p95 |\n|---|---|---|---|---|---|---|")
+          print(f"| {a['events']} | {a['alerts']} | {a['critical']} | {a['engine_p95_ms']} ms | {api['requests']} | {api['errors_5xx']} | {api['latency_p95_ms']} ms |")
+          print("\n**Alarms:** " + ", ".join(f"{x['name']} = {x['state']}" for x in c["alarms"]))
+          print("\n| Lambda | Invocations | Errors | Throttles | p95 ms |\n|---|---|---|---|---|")
+          for f in c["lambdas"]:
+              print(f"| {f['name']} | {f['invocations']} | {f['errors']} | {f['throttles']} | {f['duration_p95_ms']} |")
+          print(f"\nImportant log lines in `{c['log_group']}` (last 30 min): {len(c['logs'])}")
+          PY
+          aws cloudformation describe-stacks --stack-name $STACK --region $AWS_REGION \
+            --query "Stacks[0].Outputs[].[OutputKey,OutputValue]" --output text \
+            | awk 'BEGIN{print "\n### Stack outputs\n\n| Output | Value |\n|---|---|"} {k=$1; $1=""; sub(/^ /,""); print "| " k " | " $0 " |"}' \
+            | grep -v SecretName >> $GITHUB_STEP_SUMMARY
 
       - name: Show stack errors on failure
         if: failure()

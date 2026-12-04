@@ -11,6 +11,8 @@ TABLE_NAME = os.getenv("TABLE_NAME", "")
 STREAM_NAME = os.getenv("STREAM_NAME", "")
 ALERT_TOPIC_ARN = os.getenv("ALERT_TOPIC_ARN", "")
 SIM_FUNCTION_NAME = os.getenv("SIM_FUNCTION_NAME", "")
+STACK_NAME = os.getenv("STACK_NAME", "cloudnex-baggage")
+LOG_GROUP = os.getenv("LOG_GROUP", f"/cloudnex/{STACK_NAME}")
 
 # Access keys. On AWS they live in Secrets Manager (ARNs below). Locally, set
 # ADMIN_KEY / INGEST_KEY to switch auth on; with neither set, local mode is open.
