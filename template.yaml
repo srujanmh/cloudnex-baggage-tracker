@@ -1,0 +1,342 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  CloudNex 2K26 - Real-Time Airport Baggage Reconciliation & Conveyor Routing
+  Anomaly Tracker. RFID events -> Kinesis -> Lambda rules engine -> DynamoDB,
+  alerts via SNS, FastAPI on Lambda behind HTTP API, React dashboard on
+  S3 + CloudFront.
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Optional email to receive critical/high baggage alerts (confirm the SNS email).
+  DRRegion:
+    Type: String
+    Default: ""
+    Description: Optional DR region for a DynamoDB global table replica (e.g. ap-south-2, must be enabled in your account).
+  DeployInVpc:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "false"
+    Description: Run the Lambdas in private subnets with VPC endpoints (adds ~USD 0.05/hour for interface endpoints).
+
+Conditions:
+  HasEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+  HasDR: !Not [!Equals [!Ref DRRegion, ""]]
+  NoDR: !Equals [!Ref DRRegion, ""]
+  UseVpc: !Equals [!Ref DeployInVpc, "true"]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]          # Graviton: ~20% cheaper per GB-second
+    MemorySize: 512
+    Timeout: 20
+    Tracing: Active
+    CodeUri: backend/
+    Environment:
+      Variables:
+        APP_MODE: aws
+        TABLE_NAME: !If [HasDR, !Ref GlobalBaggageTable, !Ref BaggageTable]
+        STREAM_NAME: !Ref EventStream
+        ALERT_TOPIC_ARN: !Ref AlertTopic
+    VpcConfig: !If
+      - UseVpc
+      - SecurityGroupIds: [!Ref LambdaSecurityGroup]
+        SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      - !Ref AWS::NoValue
+
+Resources:
+  # ---------- Event streaming ----------
+  EventStream:
+    Type: AWS::Kinesis::Stream
+    Properties:
+      StreamModeDetails: { StreamMode: ON_DEMAND }
+      RetentionPeriodHours: 24
+      StreamEncryption: { EncryptionType: KMS, KeyId: alias/aws/kinesis }
+
+  # ---------- State (single-table design) ----------
+  BaggageTable:
+    Type: AWS::DynamoDB::Table
+    Condition: NoDR
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+        - { AttributeName: gsi1pk, AttributeType: S }
+        - { AttributeName: gsi1sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: gsi1
+          KeySchema:
+            - { AttributeName: gsi1pk, KeyType: HASH }
+            - { AttributeName: gsi1sk, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true }
+
+  GlobalBaggageTable:
+    Type: AWS::DynamoDB::GlobalTable
+    Condition: HasDR
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      StreamSpecification: { StreamViewType: NEW_AND_OLD_IMAGES }
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+        - { AttributeName: gsi1pk, AttributeType: S }
+        - { AttributeName: gsi1sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      GlobalSecondaryIndexes:
+        - IndexName: gsi1
+          KeySchema:
+            - { AttributeName: gsi1pk, KeyType: HASH }
+            - { AttributeName: gsi1sk, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+      SSESpecification: { SSEEnabled: true }
+      Replicas:
+        - Region: !Ref AWS::Region
+          PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+        - Region: !Ref DRRegion
+          PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+
+  # ---------- Alerts ----------
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Baggage Alerts
+      KmsMasterKeyId: alias/aws/sns
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # ---------- Compute ----------
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: ["*"]
+        AllowMethods: ["GET", "POST", "OPTIONS"]
+        AllowHeaders: ["content-type"]
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: app.handlers.api_handler
+      Timeout: 29
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !If [HasDR, !Ref GlobalBaggageTable, !Ref BaggageTable] }
+        - SNSPublishMessagePolicy: { TopicName: !GetAtt AlertTopic.TopicName }
+        - Statement:
+            - Effect: Allow
+              Action: [kinesis:PutRecord, kinesis:PutRecords]
+              Resource: !GetAtt EventStream.Arn
+      Events:
+        Proxy:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: "/{proxy+}", Method: ANY }
+
+  StreamProcessorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: app.handlers.stream_handler
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !If [HasDR, !Ref GlobalBaggageTable, !Ref BaggageTable] }
+        - SNSPublishMessagePolicy: { TopicName: !GetAtt AlertTopic.TopicName }
+      Events:
+        Scans:
+          Type: Kinesis
+          Properties:
+            Stream: !GetAtt EventStream.Arn
+            StartingPosition: LATEST
+            BatchSize: 100
+            MaximumBatchingWindowInSeconds: 1
+            ParallelizationFactor: 1        # keep each bag's events in order
+            MaximumRetryAttempts: 3
+            BisectBatchOnFunctionError: true
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
+  SweepFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: app.handlers.sweep_handler
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !If [HasDR, !Ref GlobalBaggageTable, !Ref BaggageTable] }
+        - SNSPublishMessagePolicy: { TopicName: !GetAtt AlertTopic.TopicName }
+      Events:
+        EveryMinute:
+          Type: Schedule
+          Properties: { Schedule: rate(1 minute) }
+
+  # ---------- Dashboard hosting (private S3 + CloudFront OAC) ----------
+  DashboardBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+
+  DashboardOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-oac"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  DashboardCDN:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        PriceClass: PriceClass_200
+        Origins:
+          - Id: dashboard
+            DomainName: !GetAtt DashboardBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt DashboardOAC.Id
+            S3OriginConfig: { OriginAccessIdentity: "" }
+        DefaultCacheBehavior:
+          TargetOriginId: dashboard
+          ViewerProtocolPolicy: redirect-to-https
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6   # Managed-CachingOptimized
+        CustomErrorResponses:
+          - { ErrorCode: 403, ResponseCode: 200, ResponsePagePath: /index.html }
+
+  DashboardBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DashboardBucket
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action: s3:GetObject
+            Resource: !Sub "${DashboardBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${DashboardCDN}"
+
+  # ---------- Optional private networking ----------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Condition: UseVpc
+    Properties:
+      CidrBlock: 10.40.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-vpc" }]
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Condition: UseVpc
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.40.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Condition: UseVpc
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.40.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Condition: UseVpc
+    Properties: { VpcId: !Ref Vpc }
+
+  SubnetARoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: UseVpc
+    Properties: { SubnetId: !Ref PrivateSubnetA, RouteTableId: !Ref PrivateRouteTable }
+
+  SubnetBRoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: UseVpc
+    Properties: { SubnetId: !Ref PrivateSubnetB, RouteTableId: !Ref PrivateRouteTable }
+
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: UseVpc
+    Properties:
+      GroupDescription: Baggage tracker Lambdas (egress to VPC endpoints only)
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        # Subnets have no internet/NAT route, so HTTPS can only reach the VPC endpoints.
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0 }
+
+  EndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: UseVpc
+    Properties:
+      GroupDescription: Interface endpoints, HTTPS from the Lambdas
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, SourceSecurityGroupId: !Ref LambdaSecurityGroup }
+
+  DynamoDBEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseVpc
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.dynamodb"
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref PrivateRouteTable]
+
+  KinesisEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseVpc
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.kinesis-streams"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+
+  SnsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: UseVpc
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.sns"
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+
+Outputs:
+  ApiUrl:
+    Description: Base URL of the API (use as VITE_API_URL)
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  DashboardUrl:
+    Description: Ops dashboard
+    Value: !Sub "https://${DashboardCDN.DomainName}"
+  DashboardBucketName:
+    Value: !Ref DashboardBucket
+  DistributionId:
+    Value: !Ref DashboardCDN
+  StreamName:
+    Value: !Ref EventStream
+  AlertTopicArn:
+    Value: !Ref AlertTopic

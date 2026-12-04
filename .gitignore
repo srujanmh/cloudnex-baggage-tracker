@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.aws-sam/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+samconfig.toml
+.DS_Store
