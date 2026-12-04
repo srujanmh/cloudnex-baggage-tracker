@@ -103,8 +103,8 @@ def main():
        ttl.get("TimeToLiveStatus"))
     ok("DynamoDB", "gsi1 index active", any(g["IndexName"] == "gsi1" and g["IndexStatus"] == "ACTIVE"
                                             for g in t.get("GlobalSecondaryIndexes", [])))
-    ok("DynamoDB", "deletion protection", t.get("DeletionProtectionEnabled"), "off (stack delete can remove the table)",
-       warn=True)
+    dp = t.get("DeletionProtectionEnabled")
+    ok("DynamoDB", "deletion protection", dp, "on" if dp else "off (the table can be deleted)", warn=True)
     rec("INFO", "DynamoDB", "items / size", f"{t.get('ItemCount')} items, {t.get('TableSizeBytes', 0) // 1024} KB "
         "(refreshed by AWS about every 6 h)")
 
